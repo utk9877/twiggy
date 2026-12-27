@@ -9,7 +9,7 @@ from typing import Any
 
 import anyio
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from sqlalchemy import select
@@ -395,17 +395,41 @@ def group_guest_add(code: str, body: GuestAddIn):
 
 
 WEB = ROOT / "web"
-api.mount("/static", StaticFiles(directory=WEB), name="static")
+class _Static(StaticFiles):
+    """Static files that browsers must revalidate (ETag), so a deploy is picked up on the next load."""
+
+    async def get_response(self, path, scope):
+        resp = await super().get_response(path, scope)
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
+
+api.mount("/static", _Static(directory=WEB), name="static")
+
+
+def _page(name: str) -> HTMLResponse:
+    """Serve an HTML page with versioned asset URLs (?v=<content hash>), so a new deploy can't be masked by
+    a cached app.js or style.css."""
+    import hashlib
+    import re as _re
+    html = (WEB / name).read_text()
+
+    def stamp(m):
+        f = WEB / m.group(2)
+        v = hashlib.sha1(f.read_bytes()).hexdigest()[:10] if f.exists() else "0"
+        return f'{m.group(1)}/static/{m.group(2)}?v={v}"'
+    html = _re.sub(r'((?:src|href)=")/static/([\w.-]+)"', stamp, html)
+    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
 
 @api.get("/", include_in_schema=False)
 def index():
-    return FileResponse(WEB / "index.html")
+    return _page("index.html")
 
 
 @api.get("/g/{code}", include_in_schema=False)
 def group_page(code: str):
-    return FileResponse(WEB / "group.html")
+    return _page("group.html")
 
 
 # --------------------------------------------------------------------------- top-level dispatcher
