@@ -245,3 +245,12 @@ def test_negated_words_are_not_searched(make_user, call):
     uid = make_user("veg", ["peanut"])
     r = call(uid, "search_dishes", {"query": "something spicy, no peanuts", "min_spice": 3})
     assert r["count"] > 0 and not any("Peanut" in d["name"] for d in r["dishes"])
+
+
+def test_empty_search_gives_facts_not_silence(make_user, call):
+    uid = make_user("jain", ["gluten"], city="Mumbai")
+    r = call(uid, "search_dishes", {"query": "gulab jamun"})
+    assert r["count"] == 0
+    assert "Bengaluru" in r["note"] and "Cuisines open in Mumbai" in r["note"] and "Do NOT" in r["note"]
+    r = call(uid, "search_dishes", {"query": "kesar peda"})
+    assert "NOT matches" in r["note"]

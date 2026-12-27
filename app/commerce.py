@@ -227,7 +227,9 @@ def search_dishes(s: Session, user: User, *, query: str | None = None, city: str
     note = None
     if ignored:
         note = (f"Ignored words that are not on any menu: {', '.join(ignored)}. Diet and allergens are applied "
-                f"automatically from the user's profile.")
+                f"automatically from the user's profile."
+                + ("" if terms else " The results below are general picks, NOT matches for those words: if the user "
+                                    "named a specific dish, it is not on Twiggy; say so before offering these."))
     if terms and len(terms) > 1 and best < len(terms):
         note = (f"No open restaurant in {city_n} has a dish matching all of: {', '.join(terms)}. These are partial "
                 f"matches; tell the user the exact dish isn't available here before suggesting one.")
@@ -236,6 +238,8 @@ def search_dishes(s: Session, user: User, *, query: str | None = None, city: str
     if not include_unsafe:
         tier = [o for o in tier if o.safe_for_you]
     found = tier
+    if not found:
+        note = _empty_search_note(s, user, city_n, rs, terms, cuisine, hidden, restaurant_id)
     keys = {"price": lambda x: (x.price, -x.rating), "eta": lambda x: (x.eta_minutes, -x.rating),
             "spice": lambda x: (-x.spice_level, -x.rating), "rating": lambda x: (-x.rating, x.price)}
     found.sort(key=keys.get(sort_by, keys["rating"]))
@@ -245,6 +249,31 @@ def search_dishes(s: Session, user: User, *, query: str | None = None, city: str
                                      max_spice=max_spice, sort_by=sort_by).items() if v is not None}
     return SearchDishesResult(city=city_n, count=len(found[:limit]), dishes=found[:limit], applied_filters=filters,
                               hidden_unsafe_count=hidden, note=note)
+
+
+def _empty_search_note(s: Session, user: User, city: str, rs: list[Restaurant], terms: list[str],
+                       cuisine: str | None, hidden: int, restaurant_id: str | None) -> str:
+    """Facts for an empty result, so the model offers real options instead of inventing dishes."""
+    what = " ".join(terms) or (cuisine or "")
+    parts = [f"Nothing{' for ' + repr(what) if what else ''} in {city} matches these filters."]
+    if hidden:
+        parts.append(f"{hidden} matching dish(es) exist but are hidden because they break the user's diet or "
+                     f"allergens.")
+    elif what and not restaurant_id:
+        elsewhere = sorted({r.city for r in s.scalars(select(Restaurant).where(Restaurant.is_open.is_(True),
+                                                                                Restaurant.city != city))
+                            if (not cuisine or cuisine.lower() in r.cuisine.lower())
+                            and any(_matches(terms, d.name, r.cuisine) for d in r.dishes)})
+        if elsewhere:
+            parts.append(f"Such dishes exist only in {', '.join(elsewhere)}, and delivery is within the user's city.")
+        else:
+            parts.append("No restaurant on Twiggy has such a dish.")
+    cuisines = sorted({r.cuisine for r in rs if r.is_open})
+    if cuisines and not restaurant_id:
+        parts.append(f"Cuisines open in {city}: {', '.join(cuisines)}.")
+    parts.append("Tell the user plainly. Do NOT name or suggest any dish that no search returned; offer to search "
+                 "one of the available cuisines instead.")
+    return " ".join(parts)
 
 
 # ---------------------------------------------------------------- cart

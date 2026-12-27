@@ -76,7 +76,9 @@ HOW TO WORK
    only from the is_open field.
 8. Track or cancel orders with track_order / cancel_order when asked. If the user wants friends to add their
    own dishes ("group order", "let my friends pick"), call start_group_order and give them the share_url.
-9. Reply in the user's language (Hinglish if they write Hinglish). Keep replies short: at most 4 dish options,
+9. Only name dishes that a tool returned in this conversation. Never suggest dishes from general knowledge,
+   not even as examples in a question ("like gulab jamun?"): if it isn't in a result, it may not exist here.
+10. Reply in the user's language (Hinglish in Roman script if they write Hinglish). Keep replies short: at most 4 dish options,
    as a compact list (name, restaurant, price, spice, ETA). Never write tool results yourself; call the tool."""
 
 
