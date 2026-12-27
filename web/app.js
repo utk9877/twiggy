@@ -82,7 +82,7 @@ async function boot() {
     renderProfileMini();
     show("chat");
     refreshCart();
-    renderSuggestions();
+    greet(); loadSuggestions(); startRolling();
     resumeTracking();
   } catch { show("auth"); }
 }
@@ -194,6 +194,7 @@ function wireGroupBox() {
 // While a group order is open, friends change the cart from elsewhere: keep the panel fresh.
 setInterval(() => { if (state.group && state.token && !$("#chat").hidden && !document.hidden) refreshCart(); }, 5000);
 function renderCart(cart) {
+  state.cart = cart;
   const el = $("#cart");
   const by = Object.fromEntries(((state.group && state.group.items) || []).map((i) => [i.dish_id, i.added_by]));
   if (!cart || !cart.items.length) {
@@ -302,13 +303,79 @@ async function loadOrders() {
 }
 
 // ------------------------------------------------------------------ chat
-function renderSuggestions() {
-  const h = new Date().getHours();
-  const meal = h < 11 ? "a quick breakfast" : h < 16 ? "a light lunch" : h < 19 ? "an evening snack" : "dinner";
-  const s = [`suggest ${meal}`, "something spicy under ₹300 that arrives in 30 minutes", "a dessert under 150", "kuch meetha bhejo", "track my order"];
-  $("#suggestions").innerHTML = s.map((x) => `<button class="chip">${esc(x)}</button>`).join("");
-  $$("#suggestions .chip").forEach((b) => b.onclick = () => send(b.textContent));
+// Rolling suggestions: built on the server from the catalogue (open, safe for this user, real prices), no LLM.
+const FALLBACK_SUGS = [{ emoji: "🍛", tag: "Dinner", text: "suggest dinner" }, { emoji: "⚡", tag: "Quick bites", text: "what arrives in 30 minutes?" },
+  { emoji: "💸", tag: "Pocket-friendly", text: "best dishes under ₹200" }, { emoji: "👥", tag: "With friends", text: "start a group order" }];
+const roll = { list: [], at: 0, timer: null, paused: false, tryAt: 0 };
+async function loadSuggestions() {
+  try { roll.list = (await api("/api/suggestions")).suggestions; } catch { roll.list = []; }
+  if (!roll.list.length) roll.list = FALLBACK_SUGS;
+  // chips show 0..3; the "Try" line and the ghost prompt start further along, so all three differ
+  roll.at = 0; roll.tryAt = 5; renderSuggestions(true); rotateTry();
+  if (!state.next && !$$("#messages .msg").length) setNext(roll.list[4 % roll.list.length].text);
 }
+function chipHTML(x) { return `<button class="chip" title="${esc(x.tag)}"><span class="chip-e">${x.emoji}</span>${esc(x.text)}</button>`; }
+function renderSuggestions(first) {
+  const box = $("#suggestions"), L = roll.list.length ? roll.list : FALLBACK_SUGS, n = Math.min(4, L.length);
+  const show = Array.from({ length: n }, (_, k) => L[(roll.at + k) % L.length]);
+  const paint = () => {
+    box.innerHTML = show.map(chipHTML).join("");
+    $$(".chip", box).forEach((b, k) => b.onclick = () => send(show[k].text));
+    box.classList.remove("fade");
+  };
+  if (first) paint(); else { box.classList.add("fade"); setTimeout(paint, 260); }
+}
+function startRolling() {
+  clearInterval(roll.timer);
+  roll.timer = setInterval(() => {
+    if (roll.paused || state.busy || document.hidden || roll.list.length <= 4) return;
+    roll.at = (roll.at + 4) % roll.list.length; renderSuggestions(false);
+  }, 7000);
+}
+$("#suggestions").onmouseenter = () => (roll.paused = true);
+$("#suggestions").onmouseleave = () => (roll.paused = false);
+function rotateTry() {
+  const el = $("#try-ex"); if (!el || !roll.list.length) return;
+  const x = roll.list[roll.tryAt++ % roll.list.length];
+  el.classList.add("fade");
+  setTimeout(() => { el.textContent = `"${x.text}"`; el.onclick = () => send(x.text); el.classList.remove("fade"); }, 220);
+}
+setInterval(() => { if (!document.hidden && !$("#try-ex").closest("[hidden]")) rotateTry(); }, 4200);
+function greet() {
+  const h = new Date().getHours(), name = ((state.profile && state.profile.name) || "").split(" ")[0];
+  const part = h < 5 ? "Up late" : h < 12 ? "Good morning" : h < 17 ? "Good afternoon" : "Good evening";
+  $("#hello-title").textContent = `${part}${name ? ", " + name : ""}. What are you craving?`;
+}
+
+// Next-prompt suggestion (like Claude Code): shown in the empty input, Tab sends it, → puts it in the box to edit.
+// Picked by simple rules from what just happened: no LLM call, no tokens. It never suggests a confirmation,
+// so Tab can't place an order.
+function setNext(text) {
+  state.next = text || null;
+  const i = $("#chat-input");
+  i.dataset.ph = state.next || "Ask Genie… e.g. a vegetarian dinner without dairy under 350";
+  if (!$("#mic").classList.contains("rec")) i.placeholder = i.dataset.ph;
+  i.classList.toggle("ghost", !!state.next);
+  $("#tab-hint").hidden = !state.next || !!i.value;
+}
+function nextAfterTurn(t) {
+  if (t.error || t.awaitingYes) return null;
+  if (t.ordered) return "track my order";
+  if (t.options.length) { const o = t.options[0]; return `add ${o.name} from ${o.restaurant_name}`; }
+  if (t.tools.includes("add_to_cart") && state.cart && state.cart.items.length) return "review my cart and place the order";
+  if (t.tools.includes("cancel_order")) return roll.list.length ? roll.list[roll.at % roll.list.length].text : null;
+  if (t.asked) return null;   // Genie asked a question: the answer is the user's
+  return roll.list.length ? roll.list[(roll.at + 1) % roll.list.length].text : null;
+}
+$("#chat-input").addEventListener("keydown", (e) => {
+  const i = e.target;
+  if (i.value || !state.next) return;
+  if (e.key === "Tab" && !e.shiftKey) { e.preventDefault(); const t = state.next; setNext(null); send(t); }
+  else if (e.key === "ArrowRight") { e.preventDefault(); i.value = state.next; setNext(null); }
+});
+$("#chat-input").addEventListener("input", (e) => { $("#tab-hint").hidden = !state.next || !!e.target.value; });
+$("#tab-hint").onclick = () => { if (state.next) { const t = state.next; setNext(null); send(t); } };
+
 function addMsg(role, html) {
   const m = document.createElement("div");
   m.className = `msg ${role}`;
@@ -330,11 +397,13 @@ async function send(text) {
   if (state.busy || !text.trim()) return false;
   if ("speechSynthesis" in window) speechSynthesis.cancel();
   state.busy = true; $("#send").disabled = true;
+  setNext(null); $("#hello-title") && $(".hello").classList.add("compact");
   addMsg("user", esc(text));
   const bot = addMsg("bot", '<span class="typing"></span>');
   const bubble = $(".bubble", bot), trace = $(".trace", bot);
   let full = "", errorText = "";
-  const calls = {}, seen = new Map();
+  const calls = {}, seen = new Map(), toolNames = [];
+  let ordered = false;
   try {
     const res = await fetch("/api/chat", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${state.token}` },
       body: JSON.stringify({ message: text, conversation_id: state.conv }) });
@@ -356,7 +425,7 @@ async function send(text) {
           const det = document.createElement("details");
           det.className = "tool pending";
           det.innerHTML = `<summary><span class="badge">…</span><code>${esc(toolLabel(d.name, d.args))}</code></summary><pre></pre>`;
-          trace.appendChild(det); calls[d.id] = det;
+          trace.appendChild(det); calls[d.id] = det; toolNames.push(d.name);
         } else if (d.type === "tool_result") {
           const det = calls[d.id];
           if (det) {
@@ -368,7 +437,7 @@ async function send(text) {
             (d.result.dishes || []).filter((x) => x.safe_for_you).forEach((x) => seen.set(x.id, x));
         } else if (d.type === "cart") renderCart(d.cart);
         else if (d.type === "preview") showPreview(bot, d.preview);
-        else if (d.type === "order") { track(d.order.order_id); loadOrdersQuiet(); }
+        else if (d.type === "order") { ordered = true; track(d.order.order_id); loadOrdersQuiet(); }
         else if (d.type === "policy") {
           const det = document.createElement("details");
           det.className = "tool pending policy";
@@ -394,6 +463,9 @@ async function send(text) {
   }
   if (state.speak && full) speakText(full);
   state.busy = false; $("#send").disabled = false; $("#chat-input").focus();
+  const pv = $(".preview-card .actions", bot);
+  setNext(nextAfterTurn({ error: !!errorText, awaitingYes: !!pv, ordered, options: opts, tools: toolNames,
+                          asked: !toolNames.length && /\?\s*$/.test(full.trim()) }));
   return !errorText;
 }
 const loadOrdersQuiet = () => loadOrders().catch(() => {});
@@ -528,6 +600,7 @@ $("#new-chat").onclick = async () => {
   await api("/api/chat/reset", { method: "POST", body: { conversation_id: state.conv } }).catch(() => {});
   state.conv = "c" + Date.now();
   $$("#messages .msg:not(.intro)").forEach((m) => m.remove());
+  $(".hello").classList.remove("compact"); loadSuggestions();
 };
 
 // ------------------------------------------------------------------ voice (bonus): speech in + out

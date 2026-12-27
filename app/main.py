@@ -343,6 +343,16 @@ def health():
     return {"ok": True}
 
 
+# --------------------------------------------------------------------------- rolling suggestions
+@api.get("/api/suggestions", tags=["genie"])
+def suggestions(uid: int = Depends(current_user_id)):
+    """Prompt ideas built from the catalogue for this user (open, safe, real prices). No LLM call."""
+    from app import suggest
+    with session_scope() as s:
+        user = s.get(User, uid)
+        return {"suggestions": suggest.build(s, user)}
+
+
 # --------------------------------------------------------------------------- voice input (bonus)
 _STT_PROMPT = ("Food order in English or Hinglish, written in Roman script. Words like biryani, paneer, dosa, "
                "idli, momos, meetha, kuch, bhejo, chahiye, haan, nahi, rupees.")
