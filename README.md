@@ -44,7 +44,7 @@ python -m evals.run_evals                  # M6 evals (intents 1-25; --all for 4
 | Variable | Purpose |
 |---|---|
 | `GROQ_API_KEY` | Groq key for Genie and the evals (MCP and REST don't need it) |
-| `GROQ_MODEL` / `GROQ_FALLBACK_MODELS` | `openai/gpt-oss-120b` / `qwen/qwen3.8-27b` |
+| `GROQ_MODEL` / `GROQ_FALLBACK_MODELS` | `openai/gpt-oss-120b` / `qwen/qwen3.8-27b,openai/gpt-oss-20b` (tried in order on 429s or malformed tool calls) |
 | `LLM_PRICE_IN_PER_M` / `LLM_PRICE_OUT_PER_M` | USD per 1M tokens, for the eval cost column |
 | `DATABASE_URL` | Postgres URL in production; SQLite when unset |
 | `SIM_STAGE_SECONDS` | seconds per order status in the simulator (default 20) |
@@ -271,7 +271,7 @@ Primary model `openai/gpt-oss-120b`. LLM calls served: `openai/gpt-oss-20b` 63, 
 | SDK research | Claude Code reading the installed `mcp` 2.4 source | MCP SDK v2 renamed FastMCP to `MCPServer`; tool context headers (`ctx.headers`) are used for per-user auth |
 | Debugging with evals | Claude Code + eval harness | See "What the evals caught" above. Also: the agent invented tool arguments (`veg_only` on `search_dishes`), so unknown arguments are now dropped with a note; malformed tool-call JSON from smaller models is retried on the next model; free-tier 429s are waited out briefly, then fail fast with a readable message, and rate-limit waits are reported separately in the evals |
 | UI bug found by the user | Claude Code | The `hidden` attribute was overridden by `display` rules, so the login card stayed on screen after login. Fixed with `[hidden]{display:none!important}` and checked with headless-Chrome screenshots of every view |
-| Runtime LLM | Groq `openai/gpt-oss-120b` (fallback `qwen/qwen3.8-27b`) | Genie's reasoning and tool calling; all safety rules are enforced in code, not by the model |
+| Runtime LLM | Groq `openai/gpt-oss-120b` (fallbacks `qwen/qwen3.8-27b`, `openai/gpt-oss-20b`) | Genie's reasoning and tool calling; all safety rules are enforced in code, not by the model |
 
 ## Project layout
 

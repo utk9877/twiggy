@@ -23,7 +23,7 @@ flowchart LR
   end
 
   DB[(Postgres on Render<br/>SQLite locally)]
-  LLM[Groq<br/>gpt-oss-120b, Qwen fallback]
+  LLM[Groq<br/>gpt-oss-120b,<br/>Qwen and gpt-oss-20b fallbacks]
 
   CD & GT -->|Bearer token| DISP
   WEB -->|Bearer token| DISP
@@ -52,8 +52,10 @@ commerce module**.
    as `isError: true` with a stable code (`DIET_VIOLATION`, `INVALID_CONFIRMATION`, ...).
 2. **Genie web chat**: `POST /api/chat` streams SSE events: `text` deltas, `tool_call` and
    `tool_result` (the visible trace), `cart`, `preview`, `order`, `policy`, and `done` with token,
-   cost and latency stats. Genie gets its tool definitions from `mcp.list_tools()`, so it sees
-   exactly what an external MCP client sees. It executes them through the same `run_tool`.
+   cost and latency stats. Genie gets its tool definitions from `mcp.list_tools()`, so it has the
+   same tool names and parameters as an external MCP client, with shorter descriptions and without
+   `get_profile` (the profile is already in its prompt) to save tokens. It executes them through the
+   same `run_tool`.
 3. **Live tracking (G3)**: `GET /api/orders/{id}/events?token=...` is an SSE stream that pushes
    every status change. The page also writes each change into the chat.
 
@@ -100,7 +102,8 @@ so ids can't be probed). Tests cover both (`test_orders_are_isolated`, `test_con
 ## Genie: the agent
 
 `app/agent/genie.py` runs an OpenAI-compatible tool loop against Groq (`openai/gpt-oss-120b`, with
-`qwen/qwen3.8-27b` as fallback on 429s or malformed tool calls), up to 10 steps per turn. Around the
+`qwen/qwen3.8-27b`, then `openai/gpt-oss-20b`, as fallbacks on 429s or malformed tool calls), up to
+10 steps per turn. Around the
 model sits a **policy layer in code**:
 
 * **Ask vs act** (`agent/ambiguity.py`): before the LLM runs, a deterministic check looks for a
@@ -114,7 +117,13 @@ model sits a **policy layer in code**:
   commerce layer comes from Genie's state, never from the model's arguments.
 * **Stated spending cap**: "under 300" in the user's words becomes a hard cap. A cart edit that
   would exceed it is refused before it reaches the cart.
-* **Cart change voids the pending preview**, so a stale "yes" can't place a changed cart.
+* **Cart change voids the pending preview**, so a stale "yes" can't place a changed cart. A repeat
+  preview of an *unchanged* cart keeps the yeses already given, so the user isn't asked a third time.
+* **No fake tool results**: if the model writes a tool result as text instead of calling the tool
+  (seen with a fallback model), the reply is retracted from the UI and the turn retried once with a
+  correction. Unknown tool arguments the model invents are dropped with a note.
+* **Profile budget is soft, stated cap is hard**: going over the profile budget only triggers the
+  second confirmation; a limit the user states in the chat is enforced on every cart edit.
 * **Token budget** (`agent/compact.py`): tool schemas are compacted and the model sees a trimmed
   view of each result, while MCP clients get the full typed objects.
 
@@ -136,7 +145,7 @@ blocked every time.
 ## Trade-offs
 
 * **One service, in-process agent.** Genie calls the tool executor directly instead of going
-  through an MCP client over HTTP to itself. It still uses the identical tool list and executor;
+  through an MCP client over HTTP to itself. It still uses the same tools (names and parameters) and the same executor;
   this saves a network hop and a second auth path. An HTTP-level MCP test
   (`scripts/mcp_smoke.py`, `tests/test_api_mcp.py`) covers the external path.
 * **Stateless Streamable HTTP, JSON responses.** No session affinity is needed and it works
