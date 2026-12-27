@@ -196,7 +196,7 @@ reach the LLM, since they're untrusted text.
 ## Performance
 
 Measured on the same five-turn conversation ("paneer biryani for two", "add the first one", "place the order",
-"yes", "track my order") against the real model, with `.venv`-local benchmark script `bench_chat.py`:
+"yes", "track my order") against the real model, with `python scripts/bench_chat.py <base-url>`:
 
 | | Before | After |
 |---|---|---|

@@ -31,20 +31,37 @@ def _up(x: float, step: int) -> int:
 
 
 def _safe_dishes(s: Session, user: User) -> list[DishOut]:
-    """All safe dishes from open restaurants in the user's city (search_dishes caps a call at 50, so per cuisine)."""
-    seen, out = set(), []
-    for cuisine in ("South Indian", "North Indian", "Chinese", "Street Food", "Healthy", "Seafood", "Biryani",
-                    "Desserts"):
-        for d in C.search_dishes(s, user, cuisine=cuisine, limit=50).dishes:
-            if d.safe_for_you and d.id not in seen:
-                seen.add(d.id)
-                out.append(d)
+    """All safe dishes from open restaurants in the user's city, in one pass over the cached catalogue (the same
+    open/diet/allergen rules search_dishes applies, without running eight searches)."""
+    from app import guardrails as G
+    out = []
+    for r in C._load_restaurants(s, C._city_for(user, None)):
+        if not r.is_open:
+            continue
+        for d in r.dishes:
+            if G.dish_block_reason(user, d) is None:
+                out.append(C._dish_out(user, d, r))
     return out
 
 
+_CACHE: dict[tuple, list[dict]] = {}
+
+
 def build(s: Session, user: User, now: datetime | None = None, k: int = 12) -> list[dict]:
-    """[{tag, emoji, text}], shuffled per user and hour so the set changes over the day."""
+    """Cached per user and hour (and the profile fields that change the answer): page loads cost nothing extra."""
     now = (now or datetime.now(timezone.utc)).astimezone(_IST)
+    has_usual = bool(C.usual_orders(s, user, limit=1))
+    key = (user.id, now.strftime("%Y%m%d%H"), user.diet, tuple(sorted(user.allergens or [])), user.city,
+           user.address, has_usual, k)
+    if key not in _CACHE:
+        if len(_CACHE) > 5000:
+            _CACHE.clear()
+        _CACHE[key] = _build(s, user, now, k)
+    return _CACHE[key]
+
+
+def _build(s: Session, user: User, now: datetime, k: int) -> list[dict]:
+    """[{tag, emoji, text}], shuffled per user and hour so the set changes over the day."""
     dishes = _safe_dishes(s, user)
     if not dishes:
         return [{"emoji": "🔍", "tag": "Explore", "text": "what's open near me right now?"}]
