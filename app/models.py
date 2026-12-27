@@ -75,7 +75,7 @@ class Dish(Base):
 
 
 class CartItem(Base):
-    """A user's single active cart (one restaurant at a time, like the real app)."""
+    """A user's single active cart (dishes from up to 3 restaurants; checkout splits it into one order each)."""
     __tablename__ = "cart_items"
     __table_args__ = (UniqueConstraint("user_id", "dish_id"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)

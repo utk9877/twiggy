@@ -64,7 +64,7 @@ commerce module**.
 ```
 users ──< api_tokens        (sha256(token) only, label web|mcp|eval, expires_at)
   │
-  ├──< cart_items >── dishes >── restaurants      (one active cart per user, one restaurant per cart)
+  ├──< cart_items >── dishes >── restaurants      (one active cart per user; up to 3 restaurants, one order each)
   ├──< confirmations          (id, cart_fingerprint, total, requires_extra_ack, expires_at, used_at)
   └──< orders ──< order_items (name + unit_price snapshot)
           └──< order_events   (status timeline)
@@ -101,6 +101,7 @@ so ids can't be probed). Tests cover both (`test_orders_are_isolated`, `test_con
 | Above ₹2,000 or above the profile budget | `commerce.place_order` | the preview sets `requires_extra_confirmation`; `place_order` refuses without `acknowledge_high_value=true` |
 | Injected restaurant text | `guardrails.sanitize_untrusted_text` | instruction-like sentences are removed and `description_flagged=true` is set. No tool can change the address, skip confirmation or override `is_open`, so even text that slips through can't act |
 | Group orders | `groups.guest_add` | a friend's dish goes through the same `add_to_cart` on the host's cart, so all the rules above apply; the friend's own allergies are checked too; a dish added after the host's preview voids it via the cart fingerprint |
+| Multi-restaurant cart | `commerce.add_to_cart` / `place_order` | up to 3 restaurants per cart; one preview, one confirmation and one yes cover the whole cart; checkout creates one order per restaurant. Extra orders get a child confirmation record that's already used, so `orders.confirmation_id` stays unique and nothing can be replayed. Genie may only use `replace_cart` when the user's message asks to start over |
 | Order lifecycle | `commerce.advance_order` | PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED, one stage per `SIM_STAGE_SECONDS`; cancel allowed before OUT_FOR_DELIVERY |
 
 ## Genie: the agent
@@ -175,6 +176,13 @@ blocked every time.
 * **Regex-based injection filter.** It catches all 8 injected descriptions in the dataset. The real
   defence is structural (no tool can do what the injections ask), so a miss can mislead the text
   but can't change an order.
+* **One cart, several restaurants.** Users add dishes across separate messages without being forced to
+  empty the cart. Each restaurant still delivers its own order (separate ETAs), and a single-restaurant
+  cart behaves exactly as before, so the MCP contract is unchanged for the common case.
+* **Model tiers on the free plan.** A model whose daily quota is spent is skipped until it resets;
+  `gpt-oss-20b` (which often emits malformed tool calls) is used only when the better models would need
+  a long wait. If the LLM fails after tools already succeeded, Genie replies with a summary built from the
+  real tool results instead of an error.
 * **Group orders write to the host's cart.** No separate group cart means no second set of rules to
   keep in sync, and the confirmation flow covers group orders unchanged. The cost: one host pays and
   receives, friends can't remove items themselves (the host edits the cart), and the host's diet applies

@@ -169,15 +169,48 @@ def test_over_budget_needs_second_ack(make_user, call):
     assert any("budget" in r for r in p["extra_confirmation_reasons"])
 
 
-def test_one_restaurant_per_cart(make_user, call):
+def _safe_veg_in(city, exclude=()):
+    from app.db import session_scope
+    from app.models import Dish, Restaurant
+    with session_scope() as s:
+        seen, out = set(exclude), []
+        for d in s.query(Dish).join(Restaurant).filter(Restaurant.city == city, Restaurant.is_open.is_(True),
+                                                        Dish.veg_type == "veg").order_by(Dish.id):
+            if d.restaurant_id not in seen and not d.allergens:
+                seen.add(d.restaurant_id)
+                out.append((d.id, d.restaurant_id))
+        return out
+
+
+def test_cart_combines_restaurants_and_checkout_splits_orders(make_user, call):
+    uid = make_user("veg", budget=5000)
+    picks = _safe_veg_in("Bengaluru")[:4]
+    call(uid, "add_to_cart", {"dish_id": picks[0][0]})
+    r = call(uid, "add_to_cart", {"dish_id": picks[1][0]})          # different restaurant: added, not refused
+    cart = r["cart"]
+    assert len(cart["items"]) == 2 and len(cart["restaurants"]) == 2 and cart["restaurant_id"] is None
+    call(uid, "add_to_cart", {"dish_id": picks[2][0]})
+    with pytest.raises(CommerceError) as e:                          # at most 3 restaurants
+        call(uid, "add_to_cart", {"dish_id": picks[3][0]})
+    assert e.value.code == "TOO_MANY_RESTAURANTS"
+    p = call(uid, "preview_order", {})
+    o = call(uid, "place_order", {"confirmation_id": p["confirmation_id"]})
+    assert len(o["other_orders"]) == 2 and "3 orders placed" in o["message"]
+    assert {call(uid, "track_order", {"order_id": x})["restaurant_id"] for x in [o["order_id"], *o["other_orders"]]} \
+        == {p_[1] for p_ in picks[:3]}
+    assert call(uid, "view_cart", {})["items"] == []
+    for cid in (p["confirmation_id"], p["confirmation_id"] + "-2"):  # no replay, child ids are already used
+        with pytest.raises(CommerceError) as e:
+            call(uid, "place_order", {"confirmation_id": cid})
+        assert e.value.code == "CONFIRMATION_USED"
+
+
+def test_replace_cart_empties_first(make_user, call):
     uid = make_user("veg")
-    call(uid, "add_to_cart", {"dish_id": "D0001"})
-    other, _, _ = first_dish(lambda d: d.restaurant_id != "R001" and d.veg_type == "veg" and not d.allergens)
-    with pytest.raises(CommerceError) as e:
-        call(uid, "add_to_cart", {"dish_id": other})
-    assert e.value.code == "DIFFERENT_RESTAURANT"
-    r = call(uid, "add_to_cart", {"dish_id": other, "replace_cart": True})
-    assert [i["dish_id"] for i in r["cart"]["items"]] == [other]
+    a, b = _safe_veg_in("Bengaluru")[:2]
+    call(uid, "add_to_cart", {"dish_id": a[0]})
+    r = call(uid, "add_to_cart", {"dish_id": b[0], "replace_cart": True})
+    assert [i["dish_id"] for i in r["cart"]["items"]] == [b[0]]
 
 
 def test_lifecycle_simulator_and_cancel(make_user, call):

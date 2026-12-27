@@ -200,13 +200,21 @@ function renderCart(cart) {
     el.innerHTML = '<p class="muted small" style="margin:0">Empty. Ask Genie for something tasty.</p>' + groupBox(cart);
     wireGroupBox(); return;
   }
-  el.innerHTML = `<div class="cart-rest">${esc(cart.restaurant_name)}</div><div class="muted small">ETA ${cart.eta_minutes} min</div>` +
-    cart.items.map((i) => `<div class="cart-line"><div><span class="tag ${i.veg_type}">${i.veg_type}</span>${esc(i.name)}
+  const multi = (cart.restaurants || []).length > 1;
+  const head = multi
+    ? `<div class="cart-rest">${cart.restaurants.length} restaurants</div><div class="muted small">One checkout · ${cart.restaurants.length} separate deliveries</div>`
+    : `<div class="cart-rest">${esc(cart.restaurant_name)}</div><div class="muted small">ETA ${cart.eta_minutes} min</div>`;
+  const restHead = (i, k) => multi && (k === 0 || cart.items[k - 1].restaurant_id !== i.restaurant_id)
+    ? `<div class="cart-subhead">${esc(i.restaurant_name)} <span class="muted">· ETA ${(cart.restaurants.find((r) => r.id === i.restaurant_id) || {}).eta_minutes} min</span></div>` : "";
+  const items = multi ? [...cart.items].sort((a, b) => cart.restaurants.findIndex((r) => r.id === a.restaurant_id) - cart.restaurants.findIndex((r) => r.id === b.restaurant_id)) : cart.items;
+  cart = { ...cart, items };
+  el.innerHTML = head +
+    cart.items.map((i, k) => restHead(i, k) + `<div class="cart-line"><div><span class="tag ${i.veg_type}">${i.veg_type}</span>${esc(i.name)}
       <div class="muted small">₹${i.unit_price} · spice ${i.spice_level}/5${state.group && by[i.dish_id] ? ` · ${esc(by[i.dish_id].join(", "))}` : ""}</div></div>
       <div class="qty"><button data-d="${i.dish_id}" data-q="${i.quantity - 1}">−</button>${i.quantity}
       <button data-d="${i.dish_id}" data-q="${i.quantity + 1}">+</button></div></div>`).join("") +
     `<div class="totals"><span>Total</span><span>₹${cart.total}</span></div>` +
-    cart.warnings.map((w) => `<div class="warn">⚠ ${esc(w)}</div>`).join("") +
+    cart.warnings.filter((w) => !w.startsWith("Dishes from")).map((w) => `<div class="warn">⚠ ${esc(w)}</div>`).join("") +
     `<div class="small muted" style="margin-top:10px">Ask Genie to “place the order” to get a preview.</div>` + groupBox(cart);
   wireGroupBox();
   $$(".qty button", el).forEach((b) => b.onclick = async () => {
@@ -352,10 +360,14 @@ async function send(text) {
 const loadOrdersQuiet = () => loadOrders().catch(() => {});
 
 function previewHTML(p, extraNote) {
-  return `<div class="eyebrow">Order preview · ${esc(p.cart.restaurant_name)}</div>` +
-    p.cart.items.map((i) => `<div class="line"><span>${i.quantity} × ${esc(i.name)}</span><span>₹${i.line_total}</span></div>`).join("") +
+  const rs = p.cart.restaurants || [], multi = rs.length > 1;
+  const lines = multi
+    ? rs.map((r) => `<div class="pv-rest">${esc(r.name)} <span class="muted">· ETA ${r.eta_minutes} min</span></div>` +
+        p.cart.items.filter((i) => i.restaurant_id === r.id).map((i) => `<div class="line"><span>${i.quantity} × ${esc(i.name)}</span><span>₹${i.line_total}</span></div>`).join("")).join("")
+    : p.cart.items.map((i) => `<div class="line"><span>${i.quantity} × ${esc(i.name)}</span><span>₹${i.line_total}</span></div>`).join("");
+  return `<div class="eyebrow">Order preview · ${multi ? `${rs.length} restaurants, ${rs.length} separate orders` : esc(p.cart.restaurant_name)}</div>` + lines +
     `<div class="total"><span>Total</span><span>₹${p.cart.total}</span></div>` +
-    `<div class="meta">ETA ${p.cart.eta_minutes} min · deliver to ${esc(p.deliver_to)}</div>` +
+    `<div class="meta">${multi ? "Each arrives separately; last one in ~" : "ETA "}${p.cart.eta_minutes} min · deliver to ${esc(p.deliver_to)}</div>` +
     (p.requires_extra_confirmation ? `<div class="warn">${esc(p.extra_confirmation_reasons.join("; "))}: ${extraNote}</div>` : "") +
     `<div class="actions"><button class="btn btn-primary btn-sm yes">Yes, place it</button><button class="btn btn-ghost btn-sm no">No</button></div>` +
     `<div class="small pv-status"></div>`;
@@ -451,7 +463,10 @@ async function directPreview(box) {
     try {
       const o = await api("/api/orders", { method: "POST", body: { confirmation_id: p.confirmation_id, acknowledge_high_value: acked } });
       $(".actions", c).remove();
-      st.innerHTML = `✅ Order <span class="mono">${esc(o.order_id)}</span> placed · ETA ${o.eta_minutes} min. Live tracking is on the right.`;
+      const ids = [o.order_id, ...(o.other_orders || [])];
+      st.innerHTML = ids.length > 1
+        ? `✅ ${ids.length} orders placed: ${ids.map((x) => `<span class="mono">${esc(x)}</span>`).join(", ")}. Tracking ${esc(o.order_id)} on the right; all are on the Orders page.`
+        : `✅ Order <span class="mono">${esc(o.order_id)}</span> placed · ETA ${o.eta_minutes} min. Live tracking is on the right.`;
       track(o.order_id); loadOrdersQuiet(); refreshCart();
     } catch (e) {
       yes.disabled = no.disabled = false;

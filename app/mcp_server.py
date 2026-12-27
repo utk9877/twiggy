@@ -149,8 +149,9 @@ async def search_dishes(
 
 
 @mcp.tool(description="Add a dish (e.g. D0001) to the user's cart. Refused if the dish breaks the user's diet or "
-                      "allergens, or the restaurant is closed. A cart holds one restaurant; set replace_cart=true "
-                      "to start over with another restaurant.")
+                      "allergens, or the restaurant is closed. A cart can combine dishes from up to 3 restaurants "
+                      "(checkout places one order per restaurant). replace_cart=true empties the cart first; use it "
+                      "only when the user asks to start over.")
 async def add_to_cart(
     ctx: Context,
     dish_id: Annotated[str, Field(description="Dish id such as D0001")],

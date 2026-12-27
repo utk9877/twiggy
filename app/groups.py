@@ -1,8 +1,8 @@
 """Group orders: friends add dishes to the host's cart from a shared link.
 
 Design: a friend's dish goes into the *host's* cart through commerce.add_to_cart, so every existing
-rule still applies unchanged: the host's diet and allergens, closed restaurants, one restaurant per
-cart, quantity limits. Only the host can preview and place the order, and because the confirmation id
+rule still applies unchanged: the host's diet and allergens, closed restaurants, quantity limits.
+The host's cart may also hold dishes from other restaurants; the group page shows only the group's. Only the host can preview and place the order, and because the confirmation id
 is bound to a cart fingerprint, a friend adding a dish after the host's preview voids that preview
 (CART_CHANGED). Friends can optionally state their own allergens/diet, which are checked too.
 
@@ -54,14 +54,14 @@ def active_group(s: Session, user: User) -> GroupOrder | None:
 
 def start_group_order(s: Session, user: User, restaurant_id: str | None = None) -> GroupStarted:
     rows = C._cart_rows(s, user)
+    in_cart = {c.dish.restaurant_id: c.dish.restaurant for c in rows}
     if restaurant_id:
         r = C._get_restaurant(s, restaurant_id.strip().upper())
-        if rows and rows[0].dish.restaurant_id != r.id:
-            raise C.CommerceError("DIFFERENT_RESTAURANT",
-                                  f"Your cart has items from {rows[0].dish.restaurant.name}. Start the group order "
-                                  f"for that restaurant, or clear the cart first.")
-    elif rows:
-        r = rows[0].dish.restaurant
+    elif len(in_cart) == 1:
+        r = next(iter(in_cart.values()))
+    elif in_cart:
+        raise C.CommerceError("RESTAURANT_REQUIRED", "Your cart has dishes from several restaurants: pass the "
+                                                     "restaurant_id friends should order from.")
     else:
         raise C.CommerceError("RESTAURANT_REQUIRED", "Pick a restaurant first (pass restaurant_id) or add a dish, "
                                                      "so friends know where they're ordering from.")
@@ -142,10 +142,9 @@ def group_view(s: Session, code: str) -> dict:
         return view
     if g.status == "open":
         cart = C.view_cart(s, host)
-        if cart.items and cart.restaurant_id == g.restaurant_id:
-            items = [{"dish_id": i.dish_id, "name": i.name, "unit_price": i.unit_price, "quantity": i.quantity,
-                      "line_total": i.line_total} for i in cart.items]
-            view.update(items=_attribution(g, items), total=cart.total)
+        items = [{"dish_id": i.dish_id, "name": i.name, "unit_price": i.unit_price, "quantity": i.quantity,
+                  "line_total": i.line_total} for i in cart.items if i.restaurant_id == g.restaurant_id]
+        view.update(items=_attribution(g, items), total=sum(i["line_total"] for i in items))
     return view
 
 
@@ -171,11 +170,6 @@ def guest_add(s: Session, code: str, name: str | None, dish_id: str, quantity: i
     if dish.restaurant_id != g.restaurant_id:
         raise C.CommerceError("WRONG_RESTAURANT", f"This group order is from {g.restaurant.name}; pick a dish from "
                                                   f"its menu.")
-    rows = C._cart_rows(s, g.host)
-    if rows and rows[0].dish.restaurant_id != g.restaurant_id:
-        g.status = "closed"
-        s.flush()
-        raise C.CommerceError("GROUP_CLOSED", f"{_host_name(g.host)} switched restaurant, so this group order closed.")
     if sum(c.quantity for c in g.contributions) + quantity > GROUP_MAX_GUEST_ITEMS:
         raise C.CommerceError("GROUP_FULL", f"Friends can add at most {GROUP_MAX_GUEST_ITEMS} items in total.")
     # the friend's own needs (optional), on top of the host's rules enforced by add_to_cart

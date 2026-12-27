@@ -16,10 +16,11 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session, selectinload
 
 from app import guardrails as G
-from app.config import DATA_DIR, CONFIRMATION_TTL_SECONDS, HIGH_VALUE_THRESHOLD, MAX_QTY_PER_ITEM, SIM_STAGE_SECONDS
+from app.config import DATA_DIR, CONFIRMATION_TTL_SECONDS, HIGH_VALUE_THRESHOLD, MAX_QTY_PER_ITEM, \
+    MAX_RESTAURANTS_PER_CART, SIM_STAGE_SECONDS
 from app.geo import eta_minutes, haversine_km, normalize_city, travel_minutes, user_point
 from app.models import CartItem, Confirmation, Dish, Order, OrderEvent, OrderItem, Restaurant, User
-from app.schemas import (Cart, CartLine, CartUpdate, DishOut, MenuResult, OrderLine, OrderList, OrderOut,
+from app.schemas import (Cart, CartLine, CartRestaurant, CartUpdate, DishOut, MenuResult, OrderLine, OrderList, OrderOut,
                          OrderPreview, Profile, RestaurantSummary, SearchDishesResult, SearchRestaurantsResult,
                          TimelineEvent)
 
@@ -86,7 +87,7 @@ _STOP = {"food", "something", "some", "want", "order", "please", "get", "the", "
 
 
 _SYNONYMS = {"sweet": "dessert", "sweets": "dessert", "meetha": "dessert", "mithai": "dessert", "desert": "dessert",
-             "biriyani": "biryani", "briyani": "biryani", "noodles": "chinese", "seafood": "seafood"}
+             "biriyani": "biryani", "briyani": "biryani"}
 
 
 @lru_cache(maxsize=1)
@@ -288,16 +289,25 @@ def view_cart(s: Session, user: User) -> Cart:
     if not rows:
         return Cart(restaurant_id=None, restaurant_name=None, items=[], item_count=0, subtotal=0, delivery_fee=0,
                     total=0, eta_minutes=None, warnings=[])
-    r = rows[0].dish.restaurant
     lines = [CartLine(dish_id=c.dish.id, name=c.dish.name, unit_price=c.dish.price, quantity=c.quantity,
                       line_total=c.dish.price * c.quantity, spice_level=c.dish.spice_level,
-                      veg_type=c.dish.veg_type) for c in rows]
+                      veg_type=c.dish.veg_type, restaurant_id=c.dish.restaurant_id,
+                      restaurant_name=c.dish.restaurant.name) for c in rows]
     subtotal = sum(l.line_total for l in lines)
     ulat, ulng = user_point(user)
-    eta = max(c.dish.prep_minutes for c in rows) + travel_minutes(haversine_km(r.lat, r.lng, ulat, ulng))
+    groups = _by_restaurant(rows)
+    rests = [CartRestaurant(id=r.id, name=r.name, subtotal=sum(c.dish.price * c.quantity for c in cs),
+                            eta_minutes=max(c.dish.prep_minutes for c in cs)
+                            + travel_minutes(haversine_km(r.lat, r.lng, ulat, ulng)), is_open=r.is_open)
+             for r, cs in groups]
+    eta = max(x.eta_minutes for x in rests)
     warnings = []
-    if not r.is_open:
-        warnings.append(f"{r.name} is closed and cannot take orders.")
+    for x in rests:
+        if not x.is_open:
+            warnings.append(f"{x.name} is closed and cannot take orders.")
+    if len(rests) > 1:
+        warnings.append(f"Dishes from {len(rests)} restaurants: one checkout, placed as {len(rests)} separate orders "
+                        f"that arrive separately.")
     for c in rows:
         reason = G.dish_block_reason(user, c.dish)
         if reason:
@@ -306,8 +316,19 @@ def view_cart(s: Session, user: User) -> Cart:
         warnings.append(f"Total ₹{subtotal} is above ₹{HIGH_VALUE_THRESHOLD}: needs a second explicit confirmation.")
     if user.budget and subtotal > user.budget:
         warnings.append(f"Total ₹{subtotal} is above your default budget of ₹{user.budget}.")
-    return Cart(restaurant_id=r.id, restaurant_name=r.name, items=lines, item_count=sum(l.quantity for l in lines),
+    single = len(rests) == 1
+    return Cart(restaurant_id=rests[0].id if single else None,
+                restaurant_name=rests[0].name if single else " + ".join(x.name for x in rests),
+                items=lines, restaurants=rests, item_count=sum(l.quantity for l in lines),
                 subtotal=subtotal, delivery_fee=0, total=subtotal, eta_minutes=eta, warnings=warnings)
+
+
+def _by_restaurant(rows: list[CartItem]) -> list[tuple[Restaurant, list[CartItem]]]:
+    """Cart rows grouped by restaurant, in the order each restaurant was first added."""
+    groups: dict[str, tuple[Restaurant, list[CartItem]]] = {}
+    for c in rows:
+        groups.setdefault(c.dish.restaurant_id, (c.dish.restaurant, []))[1].append(c)
+    return list(groups.values())
 
 
 def _check_dish_allowed(user: User, dish: Dish) -> None:
@@ -330,13 +351,13 @@ def add_to_cart(s: Session, user: User, dish_id: str, quantity: int = 1, replace
         raise CommerceError("BAD_QUANTITY", f"quantity must be between 1 and {MAX_QTY_PER_ITEM}")
     _check_dish_allowed(user, dish)
     rows = _cart_rows(s, user)
-    if rows and rows[0].dish.restaurant_id != dish.restaurant_id:
-        if not replace_cart:
-            raise CommerceError("DIFFERENT_RESTAURANT",
-                                f"Cart has items from {rows[0].dish.restaurant.name}. A cart holds one restaurant; "
-                                f"call add_to_cart with replace_cart=true to empty it and start over.")
+    if replace_cart and rows:
         s.execute(delete(CartItem).where(CartItem.user_id == user.id))
         rows = []
+    rest_ids = {c.dish.restaurant_id for c in rows}
+    if dish.restaurant_id not in rest_ids and len(rest_ids) >= MAX_RESTAURANTS_PER_CART:
+        raise CommerceError("TOO_MANY_RESTAURANTS", f"A cart can hold dishes from at most {MAX_RESTAURANTS_PER_CART} "
+                                                    f"restaurants (each becomes its own order). Remove one first.")
     existing = next((c for c in rows if c.dish_id == dish.id), None)
     if existing:
         if existing.quantity + quantity > MAX_QTY_PER_ITEM:
@@ -433,22 +454,43 @@ def place_order(s: Session, user: User, confirmation_id: str, acknowledge_high_v
                             f"Total ₹{conf.total} needs a second explicit confirmation from the user (above "
                             f"₹{HIGH_VALUE_THRESHOLD} or above budget). Ask again, then pass acknowledge_high_value=true.")
     cart = view_cart(s, user)
-    r = rows[0].dish.restaurant
     now = _now()
-    order = Order(id="ORD-" + secrets.token_hex(4).upper(), user_id=user.id, restaurant_id=r.id,
-                  confirmation_id=conf.id, status="PLACED", subtotal=cart.subtotal, delivery_fee=cart.delivery_fee,
-                  total=cart.total, eta_minutes=cart.eta_minutes or 0,
-                  address=user.address or f"{user.city} (no street address on profile)", placed_at=now, updated_at=now)
-    order.items = [OrderItem(dish_id=c.dish.id, name=c.dish.name, unit_price=c.dish.price, quantity=c.quantity)
-                   for c in rows]
-    order.events = [OrderEvent(status="PLACED", at=now)]
     conf.used_at = now
-    s.add(order)
     from app.groups import mark_ordered  # local import: groups builds on this module
-    mark_ordered(s, user, order)
+    orders: list[Order] = []
+    # One checkout, one confirmation: each restaurant in the cart becomes its own order. Extra orders get a
+    # child confirmation record (already used), so orders.confirmation_id stays unique and can't be replayed.
+    for k, ((r, cs), info) in enumerate(zip(_by_restaurant(rows), cart.restaurants)):
+        cid = conf.id
+        if k:
+            cid = f"{conf.id}-{k + 1}"
+            s.add(Confirmation(id=cid, user_id=user.id, cart_fingerprint=conf.cart_fingerprint, total=info.subtotal,
+                               requires_extra_ack=conf.requires_extra_ack, created_at=now,
+                               expires_at=conf.expires_at, used_at=now))
+            s.flush()
+        order = Order(id="ORD-" + secrets.token_hex(4).upper(), user_id=user.id, restaurant_id=r.id,
+                      confirmation_id=cid, status="PLACED", subtotal=info.subtotal, delivery_fee=0,
+                      total=info.subtotal, eta_minutes=info.eta_minutes,
+                      address=user.address or f"{user.city} (no street address on profile)", placed_at=now,
+                      updated_at=now)
+        order.items = [OrderItem(dish_id=c.dish.id, name=c.dish.name, unit_price=c.dish.price, quantity=c.quantity)
+                       for c in cs]
+        order.events = [OrderEvent(status="PLACED", at=now)]
+        s.add(order)
+        mark_ordered(s, user, order)
+        orders.append(order)
     s.execute(delete(CartItem).where(CartItem.user_id == user.id))
     s.flush()
-    return _order_out(order, message=f"Order {order.id} placed with {r.name}. ETA ~{order.eta_minutes} min.")
+    first = orders[0]
+    msg = f"Order {first.id} placed with {first.restaurant.name if first.restaurant else first.restaurant_id}. " \
+          f"ETA ~{first.eta_minutes} min."
+    if len(orders) > 1:
+        msg = (f"{len(orders)} orders placed in one checkout (₹{cart.total} total): "
+               + "; ".join(f"{o.id} from {o.restaurant.name if o.restaurant else o.restaurant_id}, ETA "
+                           f"~{o.eta_minutes} min" for o in orders) + ".")
+    out = _order_out(first, message=msg)
+    out.other_orders = [o.id for o in orders[1:]]
+    return out
 
 
 # ---------------------------------------------------------------- order lifecycle

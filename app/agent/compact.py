@@ -6,6 +6,10 @@ import copy
 from datetime import datetime, timedelta, timezone
 
 
+_BOUNDS = ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "minLength", "maxLength", "pattern",
+           "minItems", "maxItems")
+
+
 def compact_schema(schema: dict) -> dict:
     """anyOf[X, null] -> type [X, null], drop titles/defaults. Saves ~40% of tool-spec tokens."""
     s = copy.deepcopy(schema)
@@ -24,6 +28,11 @@ def compact_schema(schema: dict) -> dict:
                     node.update(merged)
             node.pop("title", None)
             node.pop("default", None)
+            if "type" in node:
+                # Groq rejects a whole tool call when one value breaks a bound (min_spice: 0 vs minimum 1),
+                # failing the turn. The server validates every value anyway, so the agent's copy drops the bounds.
+                for k in _BOUNDS:
+                    node.pop(k, None)
             for v in list(node.values()):
                 walk(v)
         elif isinstance(node, list):
@@ -50,9 +59,11 @@ def _dish(d: dict) -> dict:
 
 
 def _cart(c: dict) -> dict:
+    multi = len(c.get("restaurants") or []) > 1
     return {"restaurant": c.get("restaurant_name"), "items": [
         {"id": i["dish_id"], "name": i["name"], "qty": i["quantity"], "line_total": i["line_total"],
-         "spice": i["spice_level"]} for i in c.get("items", [])],
+         "spice": i["spice_level"], **({"rest": i.get("restaurant_name")} if multi else {})}
+        for i in c.get("items", [])],
         "total": c.get("total"), "eta": c.get("eta_minutes"), "warnings": c.get("warnings") or None}
 
 
@@ -67,7 +78,8 @@ def _order(o: dict) -> dict:
     return {"order_id": o["order_id"], "status": o["status"], "restaurant": o["restaurant_name"],
             "items": [f"{i['quantity']} x {i['name']}" for i in o["items"]], "total": o["total"],
             "eta_minutes": o["eta_minutes"], "estimated_delivery": _ist(o.get("estimated_delivery_at")),
-            "deliver_to": o["deliver_to"], "can_cancel": o["can_cancel"], "message": o.get("message") or None}
+            "deliver_to": o["deliver_to"], "can_cancel": o["can_cancel"], "message": o.get("message") or None,
+            **({"other_orders": o["other_orders"]} if o.get("other_orders") else {})}
 
 
 def for_llm(name: str, data: dict) -> dict:

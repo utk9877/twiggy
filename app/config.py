@@ -40,6 +40,7 @@ LLM_PRICE_OUT = _float("LLM_PRICE_OUT_PER_M", 0.60)
 CONFIRMATION_TTL_SECONDS = int(_float("CONFIRMATION_TTL_SECONDS", 600))
 HIGH_VALUE_THRESHOLD = int(_float("HIGH_VALUE_THRESHOLD", 2000))
 MAX_QTY_PER_ITEM = 20
+MAX_RESTAURANTS_PER_CART = int(_float("MAX_RESTAURANTS_PER_CART", 3))
 # Order simulator: seconds spent in each status before advancing (demo speed).
 SIM_STAGE_SECONDS = _float("SIM_STAGE_SECONDS", 20)
 

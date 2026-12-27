@@ -110,10 +110,10 @@ The required names are kept exactly. Every tool has an input schema and an outpu
 |---|---|
 | `search_restaurants` | open restaurants in the user's city; filters `query`, `cuisine`, `veg_only`, `max_price`, `min_rating`, `max_eta_minutes`, `include_closed` |
 | `get_menu` | full menu (e.g. `R001`); each dish has `eta_minutes` and `safe_for_you` plus `blocked_reason` |
-| `add_to_cart` | `dish_id` (e.g. `D0001`), `quantity`, `replace_cart`; **refuses** diet, allergen or closed-restaurant violations |
+| `add_to_cart` | `dish_id` (e.g. `D0001`), `quantity`, `replace_cart`; **refuses** diet, allergen or closed-restaurant violations; a cart can combine up to 3 restaurants |
 | `view_cart` | items, total, ETA, warnings |
 | `preview_order` | validates and returns a **`confirmation_id`** (single use, 10 min, bound to this cart) |
-| `place_order` | **requires** that `confirmation_id`; above ₹2,000 or over budget it also needs `acknowledge_high_value=true` after a second user confirmation |
+| `place_order` | **requires** that `confirmation_id`; a multi-restaurant cart becomes one order per restaurant (`other_orders`); above ₹2,000 or over budget it also needs `acknowledge_high_value=true` after a second user confirmation |
 | `track_order` | status and timeline: PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED |
 | `cancel_order` | allowed before OUT_FOR_DELIVERY |
 | extra: `search_dishes`, `update_cart_item`, `clear_cart`, `get_profile` | dish-level search with filters (hides unsafe dishes), multi-turn edits, profile |
@@ -121,7 +121,7 @@ The required names are kept exactly. Every tool has an input schema and an outpu
 
 Refusal codes: `DIET_VIOLATION`, `ALLERGEN_VIOLATION`, `RESTAURANT_CLOSED`, `INVALID_CONFIRMATION`,
 `CONFIRMATION_EXPIRED`, `CONFIRMATION_USED`, `CART_CHANGED`, `SECOND_CONFIRMATION_REQUIRED`,
-`DIFFERENT_RESTAURANT`, `CANNOT_CANCEL`, `*_NOT_FOUND`.
+`TOO_MANY_RESTAURANTS`, `CANNOT_CANCEL`, `*_NOT_FOUND`.
 
 ## REST endpoints
 

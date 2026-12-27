@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import time
 from dataclasses import dataclass, field
@@ -32,6 +33,17 @@ from app.mcp_server import openai_tool_specs, run_tool
 from app.models import Dish, User
 
 MAX_STEPS = 10
+log = logging.getLogger("twiggy.genie")
+WEAK_MODELS = {"openai/gpt-oss-20b"}
+_REPLACE_INTENT = re.compile(r"\b(replace|instead|start over|start again|clear|empty|remove (everything|all)|only "
+                             r"(this|that|the)|switch|naya cart|hata\s*do|nikal\s*do)\b", re.I)
+
+
+def _last_user_text(st: "ConvState") -> str:
+    for m in reversed(st.messages):
+        if m.get("role") == "user" and not str(m.get("content", "")).startswith("(system)"):
+            return str(m.get("content") or "")
+    return ""
 # The agent sees the same tools as MCP clients, with shorter descriptions (the rules live in the system
 # prompt and in code) to keep every request small. get_profile is redundant: the profile is in the prompt.
 AGENT_SKIP_TOOLS = {"get_profile"}
@@ -40,7 +52,8 @@ AGENT_TOOL_DESCRIPTIONS = {
                           "max_eta_minutes).",
     "get_menu": "A restaurant's menu; each dish has eta_minutes and safe_for_you.",
     "search_dishes": "Find dishes across open restaurants; unsafe dishes for this user are hidden.",
-    "add_to_cart": "Add a dish to the cart (refused if unsafe or closed). replace_cart=true to switch restaurant.",
+    "add_to_cart": "Add a dish to the cart (refused if unsafe or closed). Dishes from up to 3 restaurants can be "
+                   "combined. replace_cart=true empties the cart first: only if the user asks to start over.",
     "update_cart_item": "Set a cart item's quantity; 0 removes it.",
     "clear_cart": "Empty the cart.",
     "view_cart": "Current cart, total and ETA.",
@@ -173,6 +186,13 @@ class Genie:
                 return args, ("BLOCKED_BY_GENIE: the user has not explicitly said yes to the latest preview. Ask "
                               "them to confirm. Do not call place_order again this turn.")
             return {"confirmation_id": p.confirmation_id, "acknowledge_high_value": p.requires_extra}, None
+        if name == "search_dishes" and not any(args.get(k) for k in ("query", "cuisine", "restaurant_id")):
+            # A model sometimes sends query=null; search with the user's own words (non-menu words are ignored).
+            args = {**args, "query": _last_user_text(st)[:200]}
+        if name == "add_to_cart" and args.get("replace_cart") and not _REPLACE_INTENT.search(_last_user_text(st)):
+            # Emptying the cart is the user's call, not the model's: without words like "replace" / "start over"
+            # in the user's message, the dish is added to the existing cart instead.
+            args = {**args, "replace_cart": False}
         if name in ("add_to_cart", "update_cart_item") and st.spend_cap:
             with session_scope() as s:
                 user = s.get(User, uid)
@@ -183,8 +203,7 @@ class Genie:
                     current = next((l.quantity for l in cart.items if l.dish_id == dish.id), 0)
                     base = 0 if (name == "add_to_cart" and args.get("replace_cart")) else cart.total
                     if name == "add_to_cart":
-                        new_total = base + dish.price * qty if cart.restaurant_id in (None, dish.restaurant_id) \
-                            or args.get("replace_cart") else dish.price * qty
+                        new_total = base + dish.price * qty
                     else:
                         new_total = cart.total + dish.price * (qty - current)
                     if new_total > st.spend_cap:
@@ -228,6 +247,7 @@ class Genie:
             yield {"type": "policy", "decision": "ask", "reason": reason}
         final_text = ""
         faked_once = False
+        done_tools: list[dict] = []  # successful tool results this turn, for a fallback reply if the LLM fails
         try:
             for _step in range(MAX_STEPS):
                 text_out, calls = "", []
@@ -264,6 +284,8 @@ class Genie:
                 blocked_place = False
                 for c in calls:
                     async for ev in self._exec(uid, st, c, stats):
+                        if ev["type"] == "tool_result" and ev["ok"]:
+                            done_tools.append(ev)
                         if (ev["type"] == "tool_result" and ev["name"] == "place_order"
                                 and ev.get("blocked_by") == "genie_policy"):
                             blocked_place = True
@@ -282,10 +304,20 @@ class Genie:
                 yield {"type": "text", "delta": msg}
         except LLMQuotaError as e:
             _drop_dangling_tool_calls(st.messages)
+            fb = "" if final_text.strip() else _fallback_reply(done_tools)
+            if fb:
+                st.messages.append({"role": "assistant", "content": fb})
+                yield {"type": "text", "delta": fb}
             yield {"type": "error", "code": "LLM_QUOTA", "message": str(e)}
         except Exception as e:  # LLM/network failure: surface it, keep the conversation consistent
             _drop_dangling_tool_calls(st.messages)
-            yield {"type": "error", "message": f"{type(e).__name__}: {e}"}
+            fb = "" if final_text.strip() else _fallback_reply(done_tools)
+            if fb:  # the tools worked; only the wording step failed. Say what happened instead of an error.
+                log.warning("LLM failed after tools ran: %s", e)
+                st.messages.append({"role": "assistant", "content": fb})
+                yield {"type": "text", "delta": fb}
+            else:
+                yield {"type": "error", "message": f"{type(e).__name__}: {e}"}
         yield {"type": "done", "latency_ms": round((time.perf_counter() - t0) * 1000), "tool_calls": stats.tool_calls,
                "llm_calls": stats.llm_calls, "prompt_tokens": stats.prompt_tokens,
                "completion_tokens": stats.completion_tokens, "cost_usd": round(stats.cost_usd, 6),
@@ -361,10 +393,18 @@ class Genie:
         """Try the primary model, then the fallbacks on 429. Short (per-minute) limits are waited out;
         a daily quota that's exhausted on every model fails fast with a readable message."""
         clean = [{k: v for k, v in m.items() if k != "turn"} for m in messages]
+        use_all = False
         for attempt in range(3):
             waits = []
-            k = offset % len(self.models)
-            for model in self.models[k:] + self.models[:k]:
+            now = time.monotonic()
+            # Skip models whose daily quota is spent (remembered from an earlier 429), unless all of them are.
+            ready = [m for m in self.models if _COOLDOWN.get(m, 0) <= now] or list(self.models)
+            # gpt-oss-20b often emits malformed tool calls: use it only when nothing better is up, or as the
+            # last attempt. A short wait for a reliable model beats a fast broken answer.
+            strong = [m for m in ready if m not in WEAK_MODELS]
+            pool = ready if (attempt == 2 or not strong or use_all) else strong
+            k = offset % len(pool)
+            for model in pool[k:] + pool[:k]:
                 if "gpt-oss" in model:
                     extra = {"reasoning_effort": "low"}
                 elif "qwen" in model:
@@ -378,8 +418,14 @@ class Genie:
                         stream_options={"include_usage": True}, extra_body=extra, **tool_kw)
                     return stream, model
                 except RateLimitError as e:
-                    waits.append(_retry_after(e))
+                    w = _retry_after(e)
+                    waits.append(w)
+                    if w > 60:  # a daily (or long) limit: don't try this model again until it resets
+                        _COOLDOWN[model] = time.monotonic() + w
             wait = min(waits or [10.0])
+            if wait > 25 and len(pool) < len(ready):
+                use_all = True  # every reliable model needs a long wait: try the weaker one before giving up
+                continue
             if wait > 25 or attempt == 2:
                 raise LLMQuotaError(wait)
             stats.rate_limit_wait_s += wait + 0.5
@@ -440,6 +486,27 @@ class LLMQuotaError(RuntimeError):
         super().__init__(f"Genie's LLM quota is used up right now (Groq free tier). Please try again in about "
                          f"{mins} minute{'s' if mins != 1 else ''}. Your cart, your orders and the MCP server "
                          f"keep working in the meantime.")
+
+
+_COOLDOWN: dict[str, float] = {}  # model -> monotonic time its long rate limit resets
+
+
+def _fallback_reply(done: list[dict]) -> str:
+    """A plain summary from real tool results, used when the LLM fails after the tools already ran."""
+    last = {e["name"]: e["result"] for e in done}
+    if "place_order" in last:
+        o = last["place_order"]
+        return f"Order {o['order_id']} is placed with {o['restaurant_name']}, ETA about {o['eta_minutes']} min."
+    if "preview_order" in last:
+        p = last["preview_order"]
+        items = ", ".join(f"{i['quantity']} × {i['name']}" for i in p["cart"]["items"])
+        return f"Here's your order preview: {items}. Total ₹{p['cart']['total']}. Shall I place this order?"
+    cart = next((last[n]["cart"] for n in ("add_to_cart", "update_cart_item", "clear_cart") if n in last), None)
+    if cart is not None:
+        items = ", ".join(f"{i['quantity']} × {i['name']}" for i in cart["items"]) or "empty"
+        msg = last[next(n for n in ("add_to_cart", "update_cart_item", "clear_cart") if n in last)]["message"]
+        return f"{msg}. Your cart: {items} (₹{cart['total']}). Say \"place the order\" when you're ready."
+    return ""
 
 
 def _retry_after(e: RateLimitError) -> float:

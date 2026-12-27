@@ -86,12 +86,24 @@ class CartLine(BaseModel):
     line_total: int
     spice_level: int
     veg_type: str
+    restaurant_id: str = ""
+    restaurant_name: str = ""
+
+
+class CartRestaurant(BaseModel):
+    id: str
+    name: str
+    subtotal: int
+    eta_minutes: int
+    is_open: bool
 
 
 class Cart(BaseModel):
-    restaurant_id: str | None
+    restaurant_id: str | None = Field(description="Set when the cart has one restaurant; null when it has several")
     restaurant_name: str | None
     items: list[CartLine]
+    restaurants: list[CartRestaurant] = Field(default_factory=list,
+                                              description="Each restaurant in the cart becomes its own order")
     item_count: int
     subtotal: int
     delivery_fee: int
@@ -146,6 +158,8 @@ class OrderOut(BaseModel):
     timeline: list[TimelineEvent]
     can_cancel: bool
     message: str = ""
+    other_orders: list[str] = Field(default_factory=list,
+                                    description="Orders placed in the same checkout (one per extra restaurant)")
 
 
 class OrderList(BaseModel):

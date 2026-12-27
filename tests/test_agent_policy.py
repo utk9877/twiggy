@@ -19,6 +19,9 @@ class FakeLLM:
         self.calls.append(kw)
         step = self.script.pop(0) if self.script else ("text", "ok")
 
+        if step[0] == "raise":
+            raise RuntimeError(step[1])
+
         async def gen():
             if step[0] == "text":
                 yield NS(choices=[NS(delta=NS(content=step[1], tool_calls=None))], usage=None)
@@ -181,3 +184,71 @@ def test_add_to_cart_is_not_a_yes_and_false_claim_is_retracted(make_user):
     assert "retract" in kinds
     after = "".join(e["delta"] for e in ev[kinds.index("retract"):] if e["type"] == "text")
     assert "Placing" not in after and "already in your cart" in after
+
+
+def test_model_cannot_empty_the_cart_on_its_own(make_user):
+    """Screenshot bug: the model called add_to_cart(replace_cart=true) and wiped the user's cart."""
+    uid = make_user("veg")
+    g = Genie(client=FakeLLM([("tool", "add_to_cart", {"dish_id": "D0001"}), ("text", "Added."),
+                              ("tool", "add_to_cart", {"dish_id": "D0003", "replace_cart": True}), ("text", "Added."),
+                              ("tool", "add_to_cart", {"dish_id": "D0005", "replace_cart": True}), ("text", "Done.")]),
+              fallbacks=[])
+    run(g, uid, "masala dosa please")
+    ev = run(g, uid, "also add D0003")
+    cart = [e for e in ev if e["type"] == "cart"][-1]["cart"]
+    assert {"D0001", "D0003"} <= {i["dish_id"] for i in cart["items"]}
+    ev = run(g, uid, "start over and just get me D0005")
+    cart = [e for e in ev if e["type"] == "cart"][-1]["cart"]
+    assert [i["dish_id"] for i in cart["items"]] == ["D0005"]
+
+
+def test_agent_schemas_drop_numeric_bounds():
+    import asyncio as _a
+    specs = _a.run(Genie(client=FakeLLM([]), fallbacks=[]).tools())
+    blob = json.dumps(specs)
+    assert '"minimum"' not in blob and '"maximum"' not in blob
+
+
+def test_llm_failure_after_tools_gives_a_real_summary(make_user):
+    uid = make_user("veg")
+    llm = FakeLLM([("tool", "add_to_cart", {"dish_id": "D0001"}), ("raise", "Failed to parse tool call arguments")])
+    ev = run(Genie(client=llm, fallbacks=[]), uid, "add a masala dosa")
+    text = "".join(e["delta"] for e in ev if e["type"] == "text")
+    assert "Mysore Masala Dosa" in text and "₹" in text
+    assert not any(e["type"] == "error" for e in ev)
+
+
+def test_empty_search_uses_the_users_words(make_user):
+    uid = make_user("nonveg", city="Mumbai")
+    llm = FakeLLM([("tool", "search_dishes", {"query": None}), ("text", "ok")])
+    ev = run(Genie(client=llm, fallbacks=[]), uid, "also add veg hakka noodles")
+    res = results(ev, "search_dishes")[0]["result"]
+    assert res["applied_filters"]["query"] == "also add veg hakka noodles"
+    assert res["dishes"] and all("noodles" in d["name"].lower() for d in res["dishes"][:3])
+
+
+def test_long_wait_on_strong_models_falls_back_to_weak_before_failing(make_user):
+    import httpx
+    from openai import RateLimitError
+    from app.agent import genie as GN
+    GN._COOLDOWN.clear()
+
+    class Client:
+        def __init__(self):
+            self.models = []
+            self.chat = NS(completions=NS(create=self.create))
+
+        async def create(self, **kw):
+            self.models.append(kw["model"])
+            if kw["model"] != "openai/gpt-oss-20b":
+                req = httpx.Request("POST", "https://x")
+                raise RateLimitError("Rate limit reached. Please try again in 50s.",
+                                     response=httpx.Response(429, request=req), body=None)
+            return await FakeLLM([("text", "hello from the fallback")]).create(**kw)
+
+    cl = Client()
+    g = Genie(client=cl, fallbacks=["qwen/qwen3.8-27b", "openai/gpt-oss-20b"])
+    ev = run(g, make_user("veg"), "masala dosa please")
+    assert "hello from the fallback" in "".join(e.get("delta", "") for e in ev if e["type"] == "text")
+    assert cl.models[-1] == "openai/gpt-oss-20b" and "openai/gpt-oss-20b" not in cl.models[:2]
+    GN._COOLDOWN.clear()
