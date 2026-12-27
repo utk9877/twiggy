@@ -1,12 +1,7 @@
 // Twiggy Genie web client: vanilla JS, no build step.
-const $ = (s, el = document) => el.querySelector(s);
-const $$ = (s, el = document) => [...el.querySelectorAll(s)];
-const ALLERGENS = ["dairy", "gluten", "soy", "peanut", "tree_nut", "egg", "shellfish"];
-const STEPS = ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"];
 const state = { token: localStorage.getItem("twg_token"), profile: null, conv: "c" + Date.now(), busy: false,
-                speak: false, tracking: null, group: null };
+                speak: false, tracking: null, group: null, ctl: null };
 
-const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 function md(text) {
   // tiny, safe markdown: escape first, then **bold**, *em*, `code`, lists, paragraphs
   const lines = esc(text).split("\n");
@@ -40,7 +35,7 @@ function md(text) {
 }
 
 async function api(path, opts = {}) {
-  const res = await fetch(path, {
+  const res = await fetchT(path, {
     ...opts,
     headers: { "content-type": "application/json", ...(state.token ? { authorization: `Bearer ${state.token}` } : {}), ...(opts.headers || {}) },
     body: opts.body && typeof opts.body !== "string" ? JSON.stringify(opts.body) : opts.body,
@@ -48,7 +43,7 @@ async function api(path, opts = {}) {
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && state.token) { logout(); throw new Error("Session expired"); }
   if (!res.ok) {
-    const err = new Error(data.message || (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail)) || res.statusText);
+    const err = new Error(errMsg(data, res.statusText));
     err.code = data.code; throw err;
   }
   return data;
@@ -86,15 +81,32 @@ async function boot() {
     state.group = b.group; renderCart(b.cart);
     greet(); loadSuggestions(b.suggestions); startRolling();
     if (b.live_order_id) track(b.live_order_id);
-  } catch { show("auth"); }
+  } catch (e) {
+    show("auth");
+    if (e.network) $("#auth-error").textContent = e.message;   // keep the token: a reload after recovery logs in again
+  }
 }
 
 function logout() {
   if (state.token) fetch("/api/auth/logout", { method: "POST", headers: { authorization: `Bearer ${state.token}` } });
   localStorage.removeItem("twg_token");
   state.token = null; state.profile = null;
+  resetChat();
+  state.cart = null; state.group = null; state.next = null;
+  if (state.ctl) state.ctl.abort();
+  if (state.tracking) { state.tracking.close(); state.tracking = null; }
+  clearInterval(roll.timer);
+  ["#cart", "#tracking", "#orders-list", "#profile-mini", "#turn-stats", "#suggestions"].forEach((q) => ($(q).innerHTML = ""));
+  $("#turn-stats").textContent = "";
+  $("#tracking-card").hidden = true;
   $("#nav").hidden = true;
   show("auth");
+}
+// Empty the conversation (new chat, or the previous user logging out).
+function resetChat() {
+  state.conv = "c" + Date.now();
+  $$("#messages .msg:not(.intro)").forEach((m) => m.remove());
+  $(".hello").classList.remove("compact");
 }
 
 // ------------------------------------------------------------------ auth
@@ -140,15 +152,23 @@ function fillProfile() {
   f.name.value = p.name || ""; f.diet.value = p.diet; f.city.value = p.city; f.address.value = p.address || "";
   f.budget.value = p.budget ?? "";
   $$('input[name="allergens"]', f).forEach((c) => (c.checked = p.allergens.includes(c.value)));
+  f.other_allergens.value = p.allergens.filter((x) => !ALLERGENS.includes(x)).join(", ");
 }
 $("#profile-form").onsubmit = async (e) => {
   e.preventDefault();
-  const f = new FormData(e.target);
-  state.profile = await api("/api/me", { method: "PUT", body: { name: f.get("name"), diet: f.get("diet"), city: f.get("city"),
-    address: f.get("address"), allergens: f.getAll("allergens"), budget: f.get("budget") ? Number(f.get("budget")) : null } });
-  renderProfileMini();
-  $("#profile-saved").textContent = "Saved ✓";
-  setTimeout(() => ($("#profile-saved").textContent = ""), 2000);
+  const f = new FormData(e.target), saved = $("#profile-saved");
+  try {
+    const body = { name: f.get("name"), diet: f.get("diet"), city: f.get("city"),
+      allergens: [...f.getAll("allergens"), ...f.get("other_allergens").split(",").map((x) => x.trim()).filter(Boolean)],
+      budget: f.get("budget") ? Number(f.get("budget")) : null };
+    // an untouched address is left out, so the server can pick the default one for a new city
+    if (f.get("address") !== (state.profile.address || "")) body.address = f.get("address");
+    state.profile = await api("/api/me", { method: "PUT", body });
+    renderProfileMini();
+    $("#who").textContent = state.profile.name || state.profile.email;
+    saved.style.color = ""; saved.textContent = "Saved ✓";
+  } catch (err) { saved.style.color = "var(--bad)"; saved.textContent = "Not saved: " + err.message; }
+  clearTimeout(saved.t); saved.t = setTimeout(() => (saved.textContent = ""), 4000);
 };
 
 // ------------------------------------------------------------------ MCP page
@@ -159,8 +179,12 @@ function fillMcp(token) {
     "\n\n# Or, in clients with native remote MCP support:\n# URL: " + location.origin + "/mcp\n# Header: Authorization: Bearer " + t;
 }
 $("#mint").onclick = async () => {
-  const r = await api("/api/auth/mcp-token", { method: "POST" });
-  $("#mcp-token").hidden = false; $("#mcp-token").textContent = r.token; fillMcp(r.token);
+  const err = $("#mcp-error");
+  err.hidden = true;
+  try {
+    const r = await api("/api/auth/mcp-token", { method: "POST" });
+    $("#mcp-token").hidden = false; $("#mcp-token").textContent = r.token; fillMcp(r.token);
+  } catch (e) { err.hidden = false; err.textContent = "Couldn't create a token: " + e.message; }
 };
 
 // ------------------------------------------------------------------ cart panel
@@ -185,16 +209,23 @@ function groupBox(cart) {
 function wireGroupBox() {
   const start = $("#group-start"), copy = $("#group-copy"), stop = $("#group-stop");
   if (start) start.onclick = async () => {
-    try { await api("/api/groups", { method: "POST", body: {} }); await refreshCart(); } catch (e) { alert(e.message); }
+    start.disabled = true;
+    try { await api("/api/groups", { method: "POST", body: {} }); await refreshCart(); }
+    catch (e) { start.disabled = false; alert(e.message); }
   };
   if (copy) copy.onclick = async () => {
     const i = $("#group-link"); i.select();
     try { await navigator.clipboard.writeText(i.value); copy.textContent = "Copied"; } catch { document.execCommand("copy"); }
   };
-  if (stop) stop.onclick = async () => { await api("/api/groups/mine/close", { method: "POST" }); refreshCart(); };
+  if (stop) stop.onclick = async () => {
+    stop.disabled = true;
+    try { await api("/api/groups/mine/close", { method: "POST" }); refreshCart(); }
+    catch (e) { stop.disabled = false; alert(e.message); }
+  };
 }
 // While a group order is open, friends change the cart from elsewhere: keep the panel fresh.
 setInterval(() => { if (state.group && state.token && !$("#chat").hidden && !document.hidden) refreshCart(); }, 5000);
+let qtyQueue = Promise.resolve();
 function renderCart(cart) {
   state.cart = cart;
   const el = $("#cart");
@@ -214,16 +245,21 @@ function renderCart(cart) {
   el.innerHTML = head +
     cart.items.map((i, k) => restHead(i, k) + `<div class="cart-line"><div><span class="tag ${i.veg_type}">${i.veg_type}</span>${esc(i.name)}
       <div class="muted small">₹${i.unit_price} · spice ${i.spice_level}/5${state.group && by[i.dish_id] ? ` · ${esc(by[i.dish_id].join(", "))}` : ""}</div></div>
-      <div class="qty"><button data-d="${i.dish_id}" data-q="${i.quantity - 1}">−</button>${i.quantity}
-      <button data-d="${i.dish_id}" data-q="${i.quantity + 1}">+</button></div></div>`).join("") +
+      <div class="qty"><button data-d="${i.dish_id}" data-delta="-1">−</button>${i.quantity}
+      <button data-d="${i.dish_id}" data-delta="1">+</button></div></div>`).join("") +
     `<div class="totals"><span>Total</span><span>₹${cart.total}</span></div>` +
     cart.warnings.filter((w) => !w.startsWith("Dishes from")).map((w) => `<div class="warn">⚠ ${esc(w)}</div>`).join("") +
     `<button class="btn btn-primary review-btn" id="review-order">Review &amp; order</button>` +
     `<div class="small muted" style="margin-top:6px">Checks budget, allergies and deliveries, then shows a preview. Nothing is placed until you say yes.</div>` + groupBox(cart);
   wireGroupBox();
-  $$(".qty button", el).forEach((b) => b.onclick = async () => {
-    try { const r = await api(`/api/cart/items/${b.dataset.d}`, { method: "PATCH", body: { quantity: Number(b.dataset.q) } }); renderCart(r.cart); }
-    catch (e) { alert(e.message); }
+  // The API takes an absolute quantity, so clicks run one at a time, each from the quantity the last one left.
+  $$(".qty button", el).forEach((b) => b.onclick = () => {
+    qtyQueue = qtyQueue.then(async () => {
+      const line = state.cart.items.find((i) => i.dish_id === b.dataset.d);
+      if (!line) return;
+      try { const r = await api(`/api/cart/items/${b.dataset.d}`, { method: "PATCH", body: { quantity: line.quantity + Number(b.dataset.delta) } }); renderCart(r.cart); }
+      catch (e) { alert(e.message); }
+    });
   });
   const rv = $("#review-order");
   if (rv) rv.onclick = reviewCart;
@@ -242,10 +278,7 @@ async function reviewCart() {
   }
 }
 
-// ------------------------------------------------------------------ tracking (SSE, G3)
-function resumeTracking() {
-  api("/api/orders").then((r) => { const live = r.orders.find((o) => !["DELIVERED", "CANCELLED"].includes(o.status)); if (live) track(live.order_id); }).catch(() => {});
-}
+// ------------------------------------------------------------------ tracking (SSE)
 function track(orderId) {
   if (state.tracking) state.tracking.close();
   $("#tracking-card").hidden = false;
@@ -259,7 +292,7 @@ function track(orderId) {
     last = o.status;
     if (["DELIVERED", "CANCELLED"].includes(o.status)) es.close();
   });
-  es.onerror = () => { es.close(); setTimeout(() => track(orderId), 4000); };
+  es.onerror = () => { es.close(); setTimeout(() => { if (state.tracking === es && state.token) track(orderId); }, 4000); };
 }
 // Cancel-before time in the user's clock (the server also sends an IST sentence for Genie)
 function clock(iso) {
@@ -297,7 +330,9 @@ function renderTracking(o) {
 
 // ------------------------------------------------------------------ orders page
 async function loadOrders() {
-  const r = await api("/api/orders");
+  let r;
+  try { r = await api("/api/orders"); }
+  catch (e) { $("#orders-list").innerHTML = `<p class="error">Couldn't load your orders: ${esc(e.message)}</p>`; return; }
   $("#orders-list").innerHTML = r.orders.length ? r.orders.map((o) => `<div class="order-row"><span class="status ${o.status}">${o.status.replaceAll("_", " ")}</span>
     <b>${esc(o.restaurant_name)}</b> · ₹${o.total} <span class="mono muted">${esc(o.order_id)}</span>
     <div class="muted small">${o.items.map((i) => `${i.quantity} × ${esc(i.name)}`).join(", ")} · ${new Date(o.placed_at).toLocaleString()}</div></div>`).join("")
@@ -407,13 +442,18 @@ async function send(text) {
   let full = "", errorText = "";
   const calls = {}, seen = new Map(), toolNames = [];
   let ordered = false;
+  // give up if the server sends nothing for 60 s, so Send never stays disabled behind a hung connection
+  const ctl = state.ctl = new AbortController();
+  let idle; const arm = () => { clearTimeout(idle); idle = setTimeout(() => ctl.abort(), 60000); };
   try {
+    arm();
     const res = await fetch("/api/chat", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${state.token}` },
-      body: JSON.stringify({ message: text, conversation_id: state.conv }) });
-    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || res.statusText);
+      body: JSON.stringify({ message: text, conversation_id: state.conv }), signal: ctl.signal });
+    if (!res.ok) throw new Error(errMsg(await res.json().catch(() => ({})), res.statusText));
     const reader = res.body.getReader(); const dec = new TextDecoder(); let buf = "";
     for (;;) {
       const { value, done } = await reader.read();
+      arm();
       if (done) break;
       buf += dec.decode(value, { stream: true });
       let i;
@@ -450,12 +490,15 @@ async function send(text) {
         else if (d.type === "error") { errorText = d.message; }
         else if (d.type === "done") {
           refreshCart();
-          $("#turn-stats").textContent = `${d.tool_calls} tool calls · ${(d.latency_ms / 1000).toFixed(1)}s · ${d.prompt_tokens + d.completion_tokens} tokens · $${d.cost_usd.toFixed(4)}`;
+          $("#turn-stats").textContent = `${d.tool_calls} tool ${d.tool_calls === 1 ? "call" : "calls"} · ${(d.latency_ms / 1000).toFixed(1)}s · ${d.prompt_tokens + d.completion_tokens} tokens · $${d.cost_usd.toFixed(4)}`;
         }
         scroll();
       }
     }
-  } catch (e) { errorText = e.message; }
+  } catch (e) {
+    errorText = ctl.signal.aborted ? "Genie stopped answering. Please try again." : e instanceof TypeError ? "Can't reach the server. Check your connection and try again." : e.message;
+  } finally { clearTimeout(idle); if (state.ctl === ctl) state.ctl = null; }
+  if (!state.token) { state.busy = false; $("#send").disabled = false; return false; }   // logged out mid-reply
   bubble.innerHTML = md(full) || (errorText ? "" : "(no reply)");
   const opts = full ? pickOptions(full, seen) : [];
   if (opts.length && !$(".preview-card", bot)) showDishOptions(bot, opts);
@@ -542,23 +585,19 @@ function showDishOptions(bot, dishes) {
 }
 async function addDish(d, btn, box, thenPreview) {
   const status = $(".opt-status", box);
-  const replace = btn.dataset.replace === "1";
   btn.disabled = true;
   try {
-    const r = await api("/api/cart/items", { method: "POST", body: { dish_id: d.id, quantity: 1, replace_cart: replace } });
+    const r = await api("/api/cart/items", { method: "POST", body: { dish_id: d.id, quantity: 1 } });
     renderCart(r.cart); refreshCart();
-    btn.dataset.replace = ""; btn.textContent = thenPreview ? "Order now" : "Added ✓";
+    btn.textContent = thenPreview ? "Order now" : "Added ✓";
     status.textContent = `${d.name} is in your cart (₹${r.cart.total} total).`;
     if (thenPreview) await directPreview(box);
   } catch (e) {
-    if (e.code === "DIFFERENT_RESTAURANT") {
-      btn.dataset.replace = "1"; btn.textContent = "Replace cart?";
-      status.textContent = "Your cart has dishes from another restaurant. Tap again to replace them with this one.";
-    } else status.textContent = e.message;
+    status.textContent = e.message;
   } finally { btn.disabled = false; }
 }
 // Preview created by a tap: shown as the same card; placing still needs a click on Yes
-// (and a second, explicit click above ₹2,000 or the budget). The server checks the confirmation id.
+// (and a second, explicit click above the high-value limit or the budget). The server checks the confirmation id.
 async function directPreview(box) {
   $$(".preview-card.direct", box).forEach((c) => c.remove());
   const c = document.createElement("div");
@@ -573,7 +612,7 @@ async function directPreview(box) {
   yes.onclick = async () => {
     if (p.requires_extra_confirmation && !acked) {
       acked = true; yes.textContent = `Yes, I confirm ₹${p.cart.total}`;
-      st.textContent = "This order is above ₹2,000 or your budget. Please confirm once more."; return;
+      st.textContent = `This order is above ₹${state.profile.high_value_threshold} or your budget. Please confirm once more.`; return;
     }
     yes.disabled = no.disabled = true;
     try {
@@ -581,8 +620,8 @@ async function directPreview(box) {
       $(".actions", c).remove();
       const ids = [o.order_id, ...(o.other_orders || [])];
       st.innerHTML = ids.length > 1
-        ? `✅ ${ids.length} orders placed: ${ids.map((x) => `<span class="mono">${esc(x)}</span>`).join(", ")}. Tracking ${esc(o.order_id)} on the right; all are on the Orders page.`
-        : `✅ Order <span class="mono">${esc(o.order_id)}</span> placed · ETA ${o.eta_minutes} min. Live tracking is on the right.`;
+        ? `✅ ${ids.length} orders placed: ${ids.map((x) => `<span class="mono">${esc(x)}</span>`).join(", ")}. Tracking ${esc(o.order_id)} in the cart panel; all are on the Orders page.`
+        : `✅ Order <span class="mono">${esc(o.order_id)}</span> placed · ETA ${o.eta_minutes} min. Live tracking is in the cart panel.`;
       if (o.cancel_before) state.cancelShort = (new Date(o.cancel_before) - new Date(o.placed_at)) < 600000;
       if (o.cancel_before) st.innerHTML += `<br><span class="small">↩ Cancel before <b>${clock(o.cancel_before)}</b>${ids.length > 1 ? " (each order separately, from the Orders page or tracking card)" : ""}.</span>`;
       track(o.order_id); loadOrdersQuiet(); refreshCart();
@@ -594,7 +633,7 @@ async function directPreview(box) {
       } else st.textContent = e.message;
     }
   };
-  no.onclick = () => { $(".actions", c).remove(); st.textContent = "Not placed. Your cart is kept; change it on the right or keep chatting."; };
+  no.onclick = () => { $(".actions", c).remove(); st.textContent = "Not placed. Your cart is kept; change it in the cart panel or keep chatting."; };
   scroll();
 }
 

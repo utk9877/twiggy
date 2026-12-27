@@ -1,18 +1,14 @@
 // Friend page for a shared group-order link: no account, no build step.
-const $ = (s, el = document) => el.querySelector(s);
-const $$ = (s, el = document) => [...el.querySelectorAll(s)];
-const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const ALLERGENS = ["dairy", "gluten", "soy", "peanut", "tree_nut", "egg", "shellfish"];
-const STEPS = ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"];
-const code = decodeURIComponent(location.pathname.split("/").pop());
+let code = null;
+try { code = decodeURIComponent(location.pathname.split("/").pop()); } catch {}
 const mine = JSON.parse(localStorage.getItem("twg_guest") || "{}");
 let menu = [], group = null, timer = null;
 
 async function api(path, opts = {}) {
-  const res = await fetch(path, { ...opts, headers: { "content-type": "application/json" },
+  const res = await fetchT(path, { ...opts, headers: { "content-type": "application/json" },
     body: opts.body ? JSON.stringify(opts.body) : undefined });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.message || (typeof data.detail === "string" ? data.detail : "Something went wrong"));
+  if (!res.ok) throw new Error(errMsg(data));
   return data;
 }
 function myAllergens() { return $$("#g-allergens input:checked").map((i) => i.value); }
@@ -57,6 +53,10 @@ function renderCart() {
   else html += `<div class="small muted" style="margin-top:10px">${esc(g.host_name)} will review the cart and place the order.</div>`;
   $("#g-cart").innerHTML = html;
 }
+function invalidLink(msg) {
+  $("#g-title").textContent = "This link doesn't work"; $("#g-lede").textContent = msg;
+  $("#g-status").hidden = true; clearInterval(timer);
+}
 async function load(withMenu) {
   try {
     group = await api(`/api/groups/${encodeURIComponent(code)}`);
@@ -64,7 +64,8 @@ async function load(withMenu) {
     $("#g-body").hidden = false; renderHead(); renderMenu(); renderCart();
     if (group.status === "closed" || (group.order && ["DELIVERED", "CANCELLED"].includes(group.order.status))) clearInterval(timer);
   } catch (e) {
-    $("#g-title").textContent = "This link doesn't work"; $("#g-lede").textContent = e.message; clearInterval(timer);
+    if (group && e.network) return;   // a hiccup while polling: keep the page, try again next tick
+    invalidLink(e.message);
   }
 }
 async function add(dishId) {
@@ -82,5 +83,5 @@ $("#g-allergens").innerHTML = ALLERGENS.map((a) => `<label class="check"><input 
   ${(mine.allergens || []).includes(a) ? "checked" : ""}> ${a.replace("_", " ")}</label>`).join("");
 $("#g-name").value = mine.name || "";
 $$("#g-allergens input").forEach((i) => (i.onchange = () => { save(); renderMenu(); }));
-load(true);
-timer = setInterval(() => load(false), 4000);
+if (code === null) invalidLink("Invalid group link.");
+else { load(true); timer = setInterval(() => load(false), 4000); }

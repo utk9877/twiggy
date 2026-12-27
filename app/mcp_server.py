@@ -10,7 +10,7 @@ import json
 from typing import Annotated, Any, Callable
 
 import anyio
-from pydantic import Field
+from pydantic import Field, StrictBool
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -20,7 +20,7 @@ from app import groups as GRP
 from app.auth import bearer_from_header, user_for_token
 from app.db import session_scope
 from app.models import User
-from app.schemas import (Cart, CartUpdate, GroupStarted, MenuResult, OrderOut, OrderPreview, Profile, SearchDishesResult,
+from app.schemas import (Cart, CartUpdate, GroupStarted, MenuResult, OrderOut, OrderPreview, Profile, Quantity, SearchDishesResult,
                          SearchRestaurantsResult)
 
 INSTRUCTIONS = """Twiggy food delivery (6 Indian cities). Rules for assistants using these tools:
@@ -155,7 +155,7 @@ async def search_dishes(
 async def add_to_cart(
     ctx: Context,
     dish_id: Annotated[str, Field(description="Dish id such as D0001")],
-    quantity: Annotated[int, Field(ge=1, le=20)] = 1,
+    quantity: Annotated[Quantity, Field(ge=1, le=20)] = 1,
     replace_cart: bool = False,
 ) -> CartUpdate:
     return await _call(ctx, "add_to_cart", CartUpdate, dish_id=dish_id, quantity=quantity, replace_cart=replace_cart)
@@ -165,7 +165,7 @@ async def add_to_cart(
 async def update_cart_item(
     ctx: Context,
     dish_id: str,
-    quantity: Annotated[int, Field(ge=0, le=20)],
+    quantity: Annotated[Quantity, Field(ge=0, le=20)],
 ) -> CartUpdate:
     return await _call(ctx, "update_cart_item", CartUpdate, dish_id=dish_id, quantity=quantity)
 
@@ -192,7 +192,7 @@ async def preview_order(ctx: Context) -> OrderPreview:
 async def place_order(
     ctx: Context,
     confirmation_id: Annotated[str, Field(description="From preview_order")],
-    acknowledge_high_value: Annotated[bool, Field(description="True only after the user confirmed a second time "
+    acknowledge_high_value: Annotated[StrictBool, Field(description="True only after the user confirmed a second time "
                                                               "for a high-value / over-budget order")] = False,
 ) -> OrderOut:
     return await _call(ctx, "place_order", OrderOut, confirmation_id=confirmation_id,

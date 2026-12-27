@@ -29,6 +29,9 @@ TRACK = re.compile(
 CANCEL = re.compile(
     r"^\s*(?:please\s+)?cancel\s+(?:my\s+|the\s+|this\s+)?(?:latest\s+|last\s+)?order(?:\s+" + _ID + r")?" + _PLEASE
     + r"|^\s*cancel\s+" + _ID + _PLEASE, re.I)
+_BARE_NO = re.compile(r"^\s*(?:no(?:pe)?(?:\s+thanks?)?|nah|nahi|nahin|stop|wait|ruk|mat\s+karo|not\s+now|"
+                      r"don'?t(?:\s+place)?(?:\s+(?:it|the\s+order))?|cancel(?:\s+(?:it|the\s+order|my\s+order))?)"
+                      r"(?:\s+(?:please|pls|yaar))?[\s.!]*$", re.I)
 REVIEW_BUTTON = "review my cart and show me the order preview"
 CART = re.compile(r"^\s*(?:show|view|see|open|what'?s\s+in)\s+(?:me\s+)?(?:my\s+|the\s+)?cart" + _PLEASE, re.I)
 
@@ -44,7 +47,9 @@ def plan(text: str, *, pending: bool, was_negative: bool) -> tuple[str, dict] | 
         return ("preview_order", {}) if not was_negative else None
     if len(t) > 140:
         return None
-    if was_negative:  # "no" / "cancel" while a preview was waiting: just don't place it
+    if was_negative:
+        if not _BARE_NO.match(t):
+            return None  # "no, add a coke": the preview is already dropped; the model handles the edit
         return "none", {"reply": "Okay, I won't place it. Your cart is unchanged: tell me what to change, or say "
                                  "\"place the order\" when you're ready."}
     if pending and _is_yes(t):
@@ -122,7 +127,7 @@ def order_reply(o: dict) -> str:
     out = [first]
     if o.get("cancellation_policy"):
         out.append(o["cancellation_policy"])
-    out.append("Live tracking is on the right.")
+    out.append("Live tracking is in the cart panel.")
     return " ".join(out)
 
 

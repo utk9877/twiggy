@@ -19,7 +19,7 @@ pip install -r requirements-dev.txt
 cp .env.example .env            # add GROQ_API_KEY (only Genie and the evals need it)
 uvicorn app.main:app --port 8000   # http://localhost:8000; first start seeds the dataset and test users
 
-pytest -q                                          # 75 tests
+pytest -q                                          # 135 tests
 python scripts/mcp_smoke.py http://localhost:8000  # end to end with the official MCP client
 python -m evals.run_evals                          # M6 evals (intents 1-25; --all for 40)
 ```
@@ -75,7 +75,7 @@ token on the **Connect MCP** page.
 |---|---|
 | `search_restaurants` | open restaurants in the user's city, with cuisine, veg, price, rating and ETA filters |
 | `get_menu` | a restaurant's menu; each dish has `eta_minutes`, `safe_for_you` and `blocked_reason` |
-| `add_to_cart` | refuses diet, allergen and closed-restaurant violations; up to 3 restaurants per cart |
+| `add_to_cart` | refuses diet, allergen, closed-restaurant and other-city dishes; up to 3 restaurants per cart |
 | `view_cart` | items, total, ETA, warnings |
 | `preview_order` | returns a `confirmation_id` (single use, 10 min, bound to this exact cart) |
 | `place_order` | requires that id; above ₹2,000 or the budget also `acknowledge_high_value=true` after a second yes |

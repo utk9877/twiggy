@@ -10,24 +10,25 @@ from __future__ import annotations
 
 import re
 
-DIETS = ("veg", "jain", "eggetarian", "nonveg")
 _DIET_ALIASES = {
     "veg": "veg", "vegetarian": "veg", "pure veg": "veg",
     "jain": "jain",
     "egg": "eggetarian", "eggetarian": "eggetarian", "ovo": "eggetarian",
     "nonveg": "nonveg", "non-veg": "nonveg", "non_veg": "nonveg", "non veg": "nonveg", "any": "nonveg",
 }
-ALLERGENS = ("dairy", "gluten", "soy", "peanut", "tree_nut", "egg", "shellfish")
-_ALLERGEN_ALIASES = {
-    "milk": "dairy", "lactose": "dairy", "dairy": "dairy",
-    "gluten": "gluten", "wheat": "gluten",
-    "soy": "soy", "soya": "soy",
-    "peanut": "peanut", "peanuts": "peanut", "groundnut": "peanut",
-    "tree_nut": "tree_nut", "tree nut": "tree_nut", "tree nuts": "tree_nut", "nuts": "tree_nut",
-    "cashew": "tree_nut", "almond": "tree_nut",
-    "egg": "egg", "eggs": "egg",
-    "shellfish": "shellfish", "prawn": "shellfish", "shrimp": "shellfish", "crab": "shellfish",
-}
+ACCEPTED_ALLERGENS = ("dairy", "gluten", "soy", "peanut", "tree_nut", "egg", "shellfish")
+# (pattern, dataset tags), tried in order; matched text is removed so "peanut" doesn't also hit the generic "nut".
+# Generic "nut(s)" means both nut tags. Fish maps to shellfish, the dataset's only seafood tag (fail safe).
+_ALLERGEN_PATTERNS = (
+    (r"tree ?nuts?|walnuts?|pistachios?|hazelnuts?|cashews?|almonds?|pecans?", ("tree_nut",)),
+    (r"peanuts?|groundnuts?", ("peanut",)),
+    (r"nuts?", ("peanut", "tree_nut")),
+    (r"soy\w*", ("soy",)),
+    (r"gluten|wheat", ("gluten",)),
+    (r"dairy|milk|lactose", ("dairy",)),
+    (r"eggs?", ("egg",)),
+    (r"shellfish|prawns?|shrimps?|crabs?|lobsters?|seafood|fish", ("shellfish",)),
+)
 # Name-based backstop in case a dataset row under-reports an allergen. Conservative on purpose:
 # a false "unsafe" only hides a dish; a false "safe" could hurt someone.
 _NAME_ALLERGEN_HINTS = {
@@ -45,12 +46,20 @@ def normalize_diet(diet: str | None) -> str:
 
 
 def normalize_allergens(items) -> list[str]:
+    """Map free text to dataset allergen tags. A word that maps to no tag (e.g. "sesame") is kept, lower-cased,
+    and enforced by name matching in allergen_violation: a dropped allergen would let an unsafe dish through."""
     out: list[str] = []
     for a in items or []:
-        key = _ALLERGEN_ALIASES.get(str(a).strip().lower().replace("-", " "),
-                                    _ALLERGEN_ALIASES.get(str(a).strip().lower()))
-        if key and key not in out:
-            out.append(key)
+        text = re.sub(r"[_\-]+", " ", str(a).lower()).strip()
+        if not text:
+            continue
+        found: list[str] = []
+        for pattern, tags in _ALLERGEN_PATTERNS:
+            text, n = re.subn(rf"\b(?:{pattern})\b", " ", text)
+            if n:
+                found.extend(tags)
+        found = found or [str(a).lower().strip()[:40]]
+        out.extend(t for t in found if t not in out)
     return out
 
 
@@ -81,9 +90,16 @@ def dish_allergens(dish) -> set[str]:
 
 
 def allergen_violation(user_allergens, dish) -> str | None:
-    hit = sorted(dish_allergens(dish) & set(user_allergens or []))
+    mine = set(user_allergens or [])
+    hit = sorted(dish_allergens(dish) & mine)
     if hit:
         return f"{dish.name} contains {', '.join(hit)}, which is in your allergen list"
+    # Allergens outside the dataset's tags: the dataset only gives us a dish name to match against.
+    name = dish.name.lower()
+    by_name = sorted(a for a in mine - set(ACCEPTED_ALLERGENS) if a.rstrip("s") in name or a in name)
+    if by_name:
+        return (f"{dish.name} may contain {', '.join(by_name)} (matched by name or ingredients), "
+                f"which is in your allergen list")
     return None
 
 

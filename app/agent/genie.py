@@ -34,17 +34,23 @@ from app.mcp_server import openai_tool_specs, run_tool
 from app.models import Dish, User
 
 MAX_STEPS = 10
+LLM_ATTEMPTS = 3                 # per model step, and per _open_stream pass
+MAX_REPLY_TOKENS = 900
+LONG_LIMIT_S = 60                # a 429 wait longer than this is a daily quota: park the model until it resets
+MAX_WAIT_S = 25                  # the longest per-minute limit worth sleeping through
+DEFAULT_RETRY_S = 10.0
+TOOL_PARAM_DESC_CHARS = 60
+MAX_TOOL_JSON_CHARS = 9000
+OLD_TOOL_RESULT_CHARS = 240
+KEEP_MESSAGES = 18
 log = logging.getLogger("twiggy.genie")
 WEAK_MODELS = {"openai/gpt-oss-20b"}
 _REPLACE_INTENT = re.compile(r"\b(replace|instead|start over|start again|clear|empty|remove (everything|all)|only "
                              r"(this|that|the)|switch|naya cart|hata\s*do|nikal\s*do)\b", re.I)
-
-
-def _last_user_text(st: "ConvState") -> str:
-    for m in reversed(st.messages):
-        if m.get("role") == "user" and not str(m.get("content", "")).startswith("(system)"):
-            return str(m.get("content") or "")
-    return ""
+ASK_ONLY_NOTE = ("\n\nTHIS TURN: the request is ambiguous ({reason}). Do not search or order. Ask exactly ONE short "
+                 "clarifying question (e.g. which cuisine or craving) and offer 2-3 example cuisines or cravings. "
+                 "Do NOT name specific dishes, restaurants or prices: you have not searched. End with a question "
+                 "mark.")
 # The agent sees the same tools as MCP clients, with shorter descriptions (the rules live in the system
 # prompt and in code) to keep every request small. get_profile is redundant: the profile is in the prompt.
 AGENT_SKIP_TOOLS = {"get_profile"}
@@ -73,9 +79,14 @@ _YES = re.compile(r"^\s*(yes|yes please|yep|yeah|yup|y|sure|ok|okay|confirm|conf
                   r"yes,? place (it|the order)|yes,? confirm|yes,? go ahead|sounds good|perfect|correct)"
                   r"[\s.!,]*(please|pls|ji|yaar|bhai)?[\s.!]*$", re.IGNORECASE)
 _NO = re.compile(r"^\s*(no|nope|nah|cancel|stop|don'?t|nahi|nahin|mat karo|ruk|wait)\b", re.IGNORECASE)
-_CAP = re.compile(r"(?:under|below|within|less than|upto|up to|max(?:imum)?|budget(?: of| is)?|not more than|"
-                  r"tak|se kam)\s*(?:rs\.?|₹|inr|rupees)?\s*(\d{2,5})", re.IGNORECASE)
+# A number is a spending cap only with a money signal. "under 30 minutes" / "up to 10 people" are not caps.
+_NOT_MONEY = (r"(?!\d)(?!\s*(?:min|mins|minutes?|hrs?|hours?|people|persons?|km|kms|items?|pcs|pieces?|plates?|"
+              r"servings?|dishes|orders?|kg|gm?|ml|%)\b)")
+_CAP = re.compile(r"(?:under|below|within|less than|upto|up to|max(?:imum)?|budget(?: of| is)?|not more than)\s*"
+                  r"(?:rs\.?|₹|inr|rupees)?\s*(\d{2,5})" + _NOT_MONEY, re.IGNORECASE)
 _CAP2 = re.compile(r"(?:rs\.?|₹)\s*(\d{2,5})\s*(?:tak|se kam|max|or less)", re.IGNORECASE)
+_CAP3 = re.compile(r"(\d{2,5})\s*(?:rs\.?|₹|rupees|/-)?\s*(?:tak|se kam)\b", re.IGNORECASE)
+_ORDER_ID = re.compile(r"ORD-[A-F0-9]{8}", re.I)
 
 
 def is_affirmative(text: str) -> bool:
@@ -83,11 +94,12 @@ def is_affirmative(text: str) -> bool:
 
 
 def is_negative(text: str) -> bool:
-    return bool(_NO.match(text.strip()))
+    # A message naming an order id is about a placed order ("cancel order ORD-..."), not a "no" to the preview.
+    return bool(_NO.match(text.strip())) and not _ORDER_ID.search(text)
 
 
 def parse_spend_cap(text: str) -> int | None:
-    m = _CAP.search(text) or _CAP2.search(text)
+    m = _CAP.search(text) or _CAP2.search(text) or _CAP3.search(text)
     return int(m.group(1)) if m else None
 
 
@@ -99,6 +111,9 @@ class Pending:
     turn: int
     yes_count: int = 0
     signature: str = ""
+    # True while the assistant's latest message is the preview prompt. A yes after any other question
+    # ("want a dessert?" -> "sure") answers that question, not this order.
+    awaiting: bool = True
 
 
 @dataclass
@@ -125,11 +140,17 @@ class TurnStats:
         return (self.prompt_tokens * LLM_PRICE_IN + self.completion_tokens * LLM_PRICE_OUT) / 1_000_000
 
 
+def _last_user_text(st: ConvState) -> str:
+    for m in reversed(st.messages):
+        if m.get("role") == "user" and not str(m.get("content", "")).startswith("(system)"):
+            return str(m.get("content") or "")
+    return ""
+
+
 class Genie:
     def __init__(self, client: AsyncOpenAI | None = None, model: str = GROQ_MODEL,
                  fallbacks: list[str] | None = None):
         self._client = client
-        self.model = model
         self.models = [model] + [m for m in (GROQ_FALLBACK_MODELS if fallbacks is None else fallbacks) if m != model]
         self._states: dict[tuple[int, str], ConvState] = {}
         self._tools: list[dict] | None = None
@@ -156,8 +177,8 @@ class Genie:
                 fn["parameters"] = compact_schema(fn["parameters"])
                 fn["description"] = AGENT_TOOL_DESCRIPTIONS.get(fn["name"], fn["description"])
                 for prop in fn["parameters"].get("properties", {}).values():
-                    if len(prop.get("description", "")) > 60:
-                        prop["description"] = prop["description"][:60].rsplit(" ", 1)[0]
+                    if len(prop.get("description", "")) > TOOL_PARAM_DESC_CHARS:
+                        prop["description"] = prop["description"][:TOOL_PARAM_DESC_CHARS].rsplit(" ", 1)[0]
             self._tools = specs
         return self._tools
 
@@ -201,7 +222,10 @@ class Genie:
                 cart = C.view_cart(s, user)
                 dish = s.get(Dish, str(args.get("dish_id", "")).strip().upper())
                 if dish is not None:
-                    qty = int(args.get("quantity", 1))
+                    try:
+                        qty = int(args.get("quantity", 1))
+                    except (TypeError, ValueError):
+                        return args, "BAD_ARGUMENTS: quantity must be a whole number"
                     current = next((l.quantity for l in cart.items if l.dish_id == dish.id), 0)
                     base = 0 if (name == "add_to_cart" and args.get("replace_cart")) else cart.total
                     if name == "add_to_cart":
@@ -220,28 +244,36 @@ class Genie:
             async for ev in self._run_turn(uid, st, text):
                 yield ev
 
-    async def _run_turn(self, uid: int, st: ConvState, text: str) -> AsyncIterator[dict]:
-        t0 = time.perf_counter()
-        stats = TurnStats()
+    def _begin_turn(self, st: ConvState, text: str) -> tuple[bool, bool]:
+        """Per-turn bookkeeping before any tool runs. Returns (user said no to the preview, has earlier replies).
+        Yes/no is read here, in code: the model never decides whether the user confirmed."""
         st.turn += 1
         negated = False
         if st.pending:
-            if is_affirmative(text):
+            if is_affirmative(text) and st.pending.awaiting:
                 st.pending.yes_count += 1
             elif is_negative(text):
                 st.pending = None
                 negated = True
+            else:
+                st.pending.awaiting, st.pending.yes_count = False, 0
         cap = parse_spend_cap(text)
         if cap:
             st.spend_cap = cap
         has_history = any(m["role"] == "assistant" for m in st.messages)
         st.messages.append({"role": "user", "content": text})
+        return negated, has_history
+
+    async def _run_turn(self, uid: int, st: ConvState, text: str) -> AsyncIterator[dict]:
+        t0 = time.perf_counter()
+        stats = TurnStats()
+        negated, has_history = self._begin_turn(st, text)
         yield {"type": "turn_start", "turn": st.turn}
 
         ctx = await anyio.to_thread.run_sync(lambda: _context(uid))
         st.seen_names |= _collect_names(ctx["cart"]) | _collect_names(ctx["usual"])  # shown in the prompt
         sys_msg = {"role": "system", "content": system_prompt(ctx, st)}
-        fast = fastpath.plan(text, pending=st.pending is not None, was_negative=negated)
+        fast = fastpath.plan(text, pending=bool(st.pending and st.pending.awaiting), was_negative=negated)
         if fast:
             # A turn code can answer exactly ("yes", "place the order", "track my order", ...): no LLM call.
             async for ev in self._fast(uid, st, fast, ctx, stats):
@@ -253,10 +285,7 @@ class Genie:
         reason = None if st.pending else clarification_reason(text, not ctx["cart"]["items"], has_history)
         if reason:
             tools = None
-            sys_msg["content"] += (f"\n\nTHIS TURN: the request is ambiguous ({reason}). Do not search or order. Ask "
-                                   "exactly ONE short clarifying question (e.g. which cuisine or craving) and offer "
-                                   "2-3 example cuisines or cravings. Do NOT name specific dishes, restaurants or "
-                                   "prices: you have not searched. End with a question mark.")
+            sys_msg["content"] += ASK_ONLY_NOTE.format(reason=reason)
             yield {"type": "policy", "decision": "ask", "reason": reason}
         final_text = ""
         faked_once = False
@@ -266,7 +295,7 @@ class Genie:
         try:
             for _step in range(MAX_STEPS):
                 text_out, calls = "", []
-                for attempt in range(3):
+                for attempt in range(LLM_ATTEMPTS):
                     try:
                         async for kind, payload in self._llm_stream([sys_msg] + _trim(st.messages), tools, stats,
                                                                      offset=attempt):
@@ -278,7 +307,7 @@ class Genie:
                         break
                     except APIError as e:
                         # Groq rejects malformed tool-call JSON from the model (400 tool_use_failed): retry.
-                        if attempt == 2 or "tool" not in str(e).lower() or text_out:
+                        if attempt == LLM_ATTEMPTS - 1 or "tool" not in str(e).lower() or text_out:
                             raise
                 if not calls and not faked_once and _FAKE_TOOL_JSON.search(text_out):
                     # The model wrote a tool result itself instead of calling the tool. Retract and retry once.
@@ -346,23 +375,28 @@ class Genie:
                 msg = "\n\n(I stopped after too many steps. Could you tell me a bit more about what you'd like?)"
                 st.messages.append({"role": "assistant", "content": msg})
                 yield {"type": "text", "delta": msg}
-        except LLMQuotaError as e:
-            _drop_dangling_tool_calls(st.messages)
-            fb = "" if final_text.strip() else _fallback_reply(done_tools)
-            if fb:
-                st.messages.append({"role": "assistant", "content": fb})
-                yield {"type": "text", "delta": fb}
-            yield {"type": "error", "code": "LLM_QUOTA", "message": str(e)}
         except Exception as e:  # LLM/network failure: surface it, keep the conversation consistent
-            _drop_dangling_tool_calls(st.messages)
-            fb = "" if final_text.strip() else _fallback_reply(done_tools)
-            if fb:  # the tools worked; only the wording step failed. Say what happened instead of an error.
-                log.warning("LLM failed after tools ran: %s", e)
-                st.messages.append({"role": "assistant", "content": fb})
-                yield {"type": "text", "delta": fb}
-            else:
-                yield {"type": "error", "message": f"{type(e).__name__}: {e}"}
+            for ev in self._recover(st, e, final_text, done_tools):
+                yield ev
         yield self._done(st, stats, t0)
+
+    def _recover(self, st: ConvState, e: Exception, final_text: str, done_tools: list[dict]) -> list[dict]:
+        """Events after the LLM failed mid-turn. If the tools already worked, say what happened (a summary of their
+        results) instead of leaving the user with nothing; a quota error is reported even then."""
+        _drop_dangling_tool_calls(st.messages)
+        quota = isinstance(e, LLMQuotaError)
+        events = []
+        fb = "" if final_text.strip() else _fallback_reply(done_tools)
+        if fb:
+            if not quota:
+                log.warning("LLM failed after tools ran: %s", e)
+            st.messages.append({"role": "assistant", "content": fb})
+            events.append({"type": "text", "delta": fb})
+        if quota:
+            events.append({"type": "error", "code": "LLM_QUOTA", "message": str(e)})
+        elif not fb:
+            events.append({"type": "error", "message": f"{type(e).__name__}: {e}"})
+        return events
 
     def _done(self, st: ConvState, stats: TurnStats, t0: float) -> dict:
         return {"type": "done", "latency_ms": round((time.perf_counter() - t0) * 1000), "tool_calls": stats.tool_calls,
@@ -380,10 +414,18 @@ class Genie:
         """Run a fast-path turn: one tool through the normal executor and policy gate, a reply from its result."""
         name, args = fast
         reply, prefix = "", ""
-        if name == "cancel_order" and not args.get("order_id"):
-            args = {"order_id": await anyio.to_thread.run_sync(lambda: _latest_cancellable(uid))}
-            if not args["order_id"]:
+        if name == "none":
+            reply = args.get("reply", "")
+        elif name == "cancel_order" and not args.get("order_id"):
+            open_orders = await anyio.to_thread.run_sync(lambda: _cancellable_orders(uid))
+            if not open_orders:
                 name, reply = "none", "You have no order that can still be cancelled."
+            elif len(open_orders) > 1:
+                # Cancelling is irreversible: never guess which of several orders the user means.
+                name, reply = "none", ("Which order should I cancel? Tell me the id:\n" + "\n".join(
+                    f"- **{o.order_id}** from {o.restaurant_name}: ₹{o.total}" for o in open_orders))
+            else:
+                args = {"order_id": open_orders[0].order_id}
         if name != "none":
             for step in range(2):
                 call = {"id": f"fp{st.turn}_{step}", "name": name, "arguments": json.dumps(args)}
@@ -435,6 +477,8 @@ class Genie:
                     result = {"ok": False, "error": str(e), "blocked_by": "commerce_rules"}
                 except TypeError as e:
                     result = {"ok": False, "error": f"BAD_ARGUMENTS: {e}"}
+        if name == "place_order" and not result["ok"] and result.get("blocked_by") == "commerce_rules":
+            st.pending = None  # expired / cart changed / used: its confirmations must not carry to a fresh preview
         # state transitions
         if result["ok"]:
             data = result["result"]
@@ -473,7 +517,7 @@ class Genie:
         a daily quota that's exhausted on every model fails fast with a readable message."""
         clean = [{k: v for k, v in m.items() if k != "turn"} for m in messages]
         use_all = False
-        for attempt in range(3):
+        for attempt in range(LLM_ATTEMPTS):
             waits = []
             now = time.monotonic()
             # Skip models whose daily quota is spent (remembered from an earlier 429), unless all of them are.
@@ -481,7 +525,7 @@ class Genie:
             # gpt-oss-20b often emits malformed tool calls: use it only when nothing better is up, or as the
             # last attempt. A short wait for a reliable model beats a fast broken answer.
             strong = [m for m in ready if m not in WEAK_MODELS]
-            pool = ready if (attempt == 2 or not strong or use_all) else strong
+            pool = ready if (attempt == LLM_ATTEMPTS - 1 or not strong or use_all) else strong
             k = offset % len(pool)
             for model in pool[k:] + pool[:k]:
                 if "gpt-oss" in model:
@@ -493,19 +537,19 @@ class Genie:
                 try:
                     tool_kw = {"tools": tools, "tool_choice": "auto"} if tools else {}
                     stream = await self.client.chat.completions.create(
-                        model=model, messages=clean, temperature=0.2, max_tokens=900, stream=True,
+                        model=model, messages=clean, temperature=0.2, max_tokens=MAX_REPLY_TOKENS, stream=True,
                         stream_options={"include_usage": True}, extra_body=extra, **tool_kw)
                     return stream, model
                 except RateLimitError as e:
                     w = _retry_after(e)
                     waits.append(w)
-                    if w > 60:  # a daily (or long) limit: don't try this model again until it resets
+                    if w > LONG_LIMIT_S:  # a daily limit: don't try this model again until it resets
                         _COOLDOWN[model] = time.monotonic() + w
-            wait = min(waits or [10.0])
-            if wait > 25 and len(pool) < len(ready):
+            wait = min(waits or [DEFAULT_RETRY_S])
+            if wait > MAX_WAIT_S and len(pool) < len(ready):
                 use_all = True  # every reliable model needs a long wait: try the weaker one before giving up
                 continue
-            if wait > 25 or attempt == 2:
+            if wait > MAX_WAIT_S or attempt == LLM_ATTEMPTS - 1:
                 raise LLMQuotaError(wait)
             stats.rate_limit_wait_s += wait + 0.5
             await asyncio.sleep(wait + 0.5)
@@ -606,7 +650,6 @@ def _invented_dishes(text: str, seen: set) -> list[str]:
         bold = re.findall(r"\*\*(.+?)\*\*", line)
         if not bold and not re.match(r"^\s*(?:[-*•]|\d+[.)]|\|)", line):
             continue  # an ordinary sentence that mentions a price, not an item being offered
-            cand = bold[0]
         else:
             s = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", line.strip().strip("|"))
             cand = re.split(r"\s[–—-]\s|:|,|\||\s\(?₹", s)[0]
@@ -647,7 +690,7 @@ def _retry_after(e: RateLimitError) -> float:
     if m and any(m.groups()):
         h, mi, s = (float(x) if x else 0.0 for x in m.groups())
         return h * 3600 + mi * 60 + s
-    return 10.0
+    return DEFAULT_RETRY_S
 
 
 def _u(usage, key: str) -> int:
@@ -656,10 +699,10 @@ def _u(usage, key: str) -> int:
 
 def _compact(result: dict) -> str:
     s = json.dumps(result, separators=(",", ":"), default=str)
-    return s if len(s) <= 9000 else s[:9000] + '..."(truncated)"'
+    return s if len(s) <= MAX_TOOL_JSON_CHARS else s[:MAX_TOOL_JSON_CHARS] + '..."(truncated)"'
 
 
-def _trim(messages: list[dict], keep: int = 18) -> list[dict]:
+def _trim(messages: list[dict], keep: int = KEEP_MESSAGES) -> list[dict]:
     """Keep the last `keep` messages (cut at a user turn) and shrink tool output from earlier turns.
     Older tool results are mostly re-sent dead weight (the reply that followed already summarised them, and the
     dish names are tracked in st.seen_names); every token re-sent counts against Groq's per-minute limit."""
@@ -672,8 +715,8 @@ def _trim(messages: list[dict], keep: int = 18) -> list[dict]:
     last_turn = max((m.get("turn", 0) for m in msgs), default=0)
     out = []
     for m in msgs:
-        if m["role"] == "tool" and m.get("turn", 0) < last_turn and len(m["content"]) > 240:
-            m = {**m, "content": m["content"][:240] + '..."(older result truncated)"'}
+        if m["role"] == "tool" and m.get("turn", 0) < last_turn and len(m["content"]) > OLD_TOOL_RESULT_CHARS:
+            m = {**m, "content": m["content"][:OLD_TOOL_RESULT_CHARS] + '..."(older result truncated)"'}
         out.append(m)
     return out
 
@@ -689,10 +732,9 @@ def _drop_dangling_tool_calls(messages: list[dict]) -> None:
                                      "content": '{"ok":false,"error":"interrupted"}'})
 
 
-def _latest_cancellable(uid: int) -> str | None:
+def _cancellable_orders(uid: int) -> list:
     with session_scope() as s:
-        orders = C.list_orders(s, s.get(User, uid), limit=5).orders
-        return next((o.order_id for o in orders if o.can_cancel), None)
+        return [o for o in C.list_orders(s, s.get(User, uid), limit=20).orders if o.can_cancel]
 
 
 def _context(uid: int) -> dict:

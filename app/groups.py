@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import secrets
+import threading
 from collections import defaultdict
 from datetime import timedelta
 
@@ -52,6 +53,9 @@ def active_group(s: Session, user: User) -> GroupOrder | None:
     return g
 
 
+_start_lock = threading.Lock()  # single-process deploy
+
+
 def start_group_order(s: Session, user: User, restaurant_id: str | None = None) -> GroupStarted:
     rows = C._cart_rows(s, user)
     in_cart = {c.dish.restaurant_id: c.dish.restaurant for c in rows}
@@ -67,16 +71,17 @@ def start_group_order(s: Session, user: User, restaurant_id: str | None = None) 
                                                      "so friends know where they're ordering from.")
     if not r.is_open:
         raise C.CommerceError("RESTAURANT_CLOSED", f"{r.name} ({r.id}) is closed and cannot take orders.")
-    g = active_group(s, user)
-    if g and g.restaurant_id != r.id:
-        g.status = "closed"
-        g = None
-    if g is None:
-        now = C._now()
-        g = GroupOrder(id=secrets.token_urlsafe(9), host_id=user.id, restaurant_id=r.id, created_at=now,
-                       expires_at=now + timedelta(hours=GROUP_TTL_HOURS))
-        s.add(g)
-        s.flush()
+    with _start_lock:  # a double click sends two requests at once: one must see the other's group
+        g = active_group(s, user)
+        if g and g.restaurant_id != r.id:
+            g.status = "closed"
+            g = None
+        if g is None:
+            now = C._now()
+            g = GroupOrder(id=secrets.token_urlsafe(9), host_id=user.id, restaurant_id=r.id, created_at=now,
+                           expires_at=now + timedelta(hours=GROUP_TTL_HOURS))
+            s.add(g)
+            s.commit()  # visible to the next caller before the lock is released
     return GroupStarted(code=g.id, share_url=share_url(g.id), restaurant_id=r.id, restaurant_name=r.name,
                         expires_at=g.expires_at,
                         message=f"Group order started at {r.name}. Share {share_url(g.id)} with friends: they add "
@@ -166,7 +171,7 @@ def guest_add(s: Session, code: str, name: str | None, dish_id: str, quantity: i
     who = clean_name(name)
     dish = s.get(Dish, (dish_id or "").strip().upper())
     if dish is None:
-        raise C.CommerceError("DISH_NOT_FOUND", f"No dish with id {dish_id!r}")
+        raise C.CommerceError("DISH_NOT_FOUND", f"No dish with id {C._short(dish_id)!r}")
     if dish.restaurant_id != g.restaurant_id:
         raise C.CommerceError("WRONG_RESTAURANT", f"This group order is from {g.restaurant.name}; pick a dish from "
                                                   f"its menu.")

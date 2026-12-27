@@ -180,14 +180,21 @@ input:focus, select:focus { outline: none; border-color: var(--blue); box-shadow
 
 @media (max-width: 960px) {
   .auth-grid { grid-template-columns: 1fr; max-width: 480px; margin: 0 auto; }
-  .chat-layout { grid-template-columns: 1fr; height: auto; }
+  .chat-layout { grid-template-columns: minmax(0, 1fr); height: auto; }
   .chat-col { height: 78vh; }
   .rule { display: none; }
   nav { gap: 0; } .who { display: none; }
 }
 
+/* phones: the nav drops under the brand and wraps, so every link stays visible */
+@media (max-width: 640px) {
+  .topbar { flex-wrap: wrap; height: auto; padding-top: 10px; padding-bottom: 6px; row-gap: 4px; }
+  nav { flex: 1 1 100%; min-width: 0; flex-wrap: wrap; row-gap: 2px; }
+  nav > * { flex: none; white-space: nowrap; }
+}
+
 /* group orders */
-.group-page { max-width: 1080px; }
+.group-page { max-width: 1080px; padding: 0 clamp(16px, 4vw, 56px); }
 .group-grid { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 20px; align-items: start; }
 .group-grid .side-col { display: flex; flex-direction: column; gap: 16px; position: sticky; top: 76px; }
 .cart-line.blocked { opacity: .55; }

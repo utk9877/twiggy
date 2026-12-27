@@ -314,3 +314,88 @@ def test_cancel_deadline_matches_simulator(make_user, call):
     assert e.value.code == "CANNOT_CANCEL" and "closed at" in str(e.value)
     t = call(uid, "track_order", {"order_id": o["order_id"]})
     assert t["cancel_before"] is None and t["cancel_seconds_left"] == 0 and "closed at" in t["cancellation_policy"]
+
+
+def test_concurrent_place_claims_confirmation_once(make_user, call):
+    from concurrent.futures import ThreadPoolExecutor
+    uid = make_user("veg")
+    call(uid, "add_to_cart", {"dish_id": "D0001"})
+    cid = call(uid, "preview_order", {})["confirmation_id"]
+
+    def place(_):
+        try:
+            return call(uid, "place_order", {"confirmation_id": cid})["status"]
+        except CommerceError as e:
+            return e.code
+
+    with ThreadPoolExecutor(8) as ex:
+        results = list(ex.map(place, range(8)))
+    assert results.count("PLACED") == 1
+    assert results.count("CONFIRMATION_USED") == 7
+
+
+def test_high_value_ack_must_be_literal_true(make_user, call):
+    uid = make_user("veg", budget=1)
+    call(uid, "add_to_cart", {"dish_id": "D0001"})
+    cid = call(uid, "preview_order", {})["confirmation_id"]
+    for bad in ("yes", "1", 1):
+        with pytest.raises(CommerceError) as e:
+            call(uid, "place_order", {"confirmation_id": cid, "acknowledge_high_value": bad})
+        assert e.value.code == "SECOND_CONFIRMATION_REQUIRED"
+
+
+def test_boolean_quantity_rejected(make_user, call):
+    uid = make_user("veg")
+    with pytest.raises(CommerceError) as e:
+        call(uid, "add_to_cart", {"dish_id": "D0001", "quantity": True})
+    assert e.value.code == "BAD_QUANTITY"
+
+
+def test_zero_budget_is_a_budget(make_user, call):
+    uid = make_user("veg", budget=0)
+    call(uid, "add_to_cart", {"dish_id": "D0001"})
+    assert call(uid, "preview_order", {})["requires_extra_confirmation"] is True
+
+
+def test_cart_refuses_dish_from_another_city(make_user, call):
+    uid = make_user("nonveg", city="Pune")
+    with pytest.raises(CommerceError) as e:
+        call(uid, "add_to_cart", {"dish_id": "D0001"})  # R001 is in Bengaluru
+    assert e.value.code == "WRONG_CITY" and "Pune" in e.value.message
+
+
+def test_track_latest_is_deterministic_after_multi_restaurant_checkout(make_user, call):
+    uid = make_user("veg")
+    picks = _safe_veg_in("Bengaluru")[:2]
+    for did, _ in picks:
+        call(uid, "add_to_cart", {"dish_id": did})
+    p = call(uid, "preview_order", {})
+    o = call(uid, "place_order", {"confirmation_id": p["confirmation_id"]})
+    ids = [o["order_id"], *o["other_orders"]]
+    assert call(uid, "track_order", {})["order_id"] == max(ids)
+
+
+def test_echoed_ids_are_truncated(make_user, call):
+    uid = make_user("veg")
+    with pytest.raises(CommerceError) as e:
+        call(uid, "add_to_cart", {"dish_id": "X" * 100000})
+    assert len(e.value.message) < 200
+
+
+def test_concurrent_group_starts_create_one_group(make_user, call):
+    from concurrent.futures import ThreadPoolExecutor
+    from app.models import GroupOrder
+    uid = make_user("veg")
+    with ThreadPoolExecutor(6) as ex:
+        codes = {r["code"] for r in ex.map(lambda _: call(uid, "start_group_order", {"restaurant_id": "R001"}),
+                                           range(6))}
+    assert len(codes) == 1
+    with session_scope() as s:
+        assert s.query(GroupOrder).filter_by(host_id=uid, status="open").count() == 1
+
+
+def test_budget_text_is_user_facing(make_user, call):
+    uid = make_user("veg", budget=1)
+    call(uid, "add_to_cart", {"dish_id": "D0001"})
+    reasons = call(uid, "preview_order", {})["extra_confirmation_reasons"]
+    assert any("your budget" in r for r in reasons) and not any("user's" in r for r in reasons)

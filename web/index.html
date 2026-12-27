@@ -159,6 +159,7 @@
       <label>Delivery address <input name="address"></label>
       <label>Default budget per order (₹) <input name="budget" type="number" min="0"></label>
       <div class="allergen-picks"></div>
+      <label>Other allergies (comma separated) <input name="other_allergens" placeholder="e.g. mustard, sesame"></label>
       <div><button class="btn btn-primary" type="submit">Save</button> <span id="profile-saved" class="muted small"></span></div>
     </form>
   </div>
@@ -172,6 +173,7 @@
       account; every cart and order stays yours.</p></div>
   <div class="card">
     <button class="btn btn-primary" id="mint">Create an MCP token</button>
+    <p class="error" id="mcp-error" hidden></p>
     <pre id="mcp-token" class="code" hidden></pre>
     <h3>Claude Desktop / Cursor</h3>
     <pre id="mcp-config" class="code"></pre>
@@ -183,6 +185,7 @@
 </section>
 </main>
 
+<script src="/static/common.js" defer></script>
 <script src="/static/app.js" defer></script>
 </body>
 </html>

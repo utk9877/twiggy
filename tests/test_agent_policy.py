@@ -379,3 +379,145 @@ def test_empty_model_reply_without_tools_is_retried_once(make_user):
     g2 = Genie(client=FakeLLM([("text", ""), ("text", "")]), fallbacks=[])
     ev = run(g2, uid, "hello there, I want a dosa", conv="d")
     assert "lost track" in "".join(e["delta"] for e in ev if e["type"] == "text")
+
+
+# ---------------------------------------------------------------- regressions from the agent review
+def _text(ev):
+    return "".join(e["delta"] for e in ev if e["type"] == "text")
+
+
+def test_yes_to_an_unrelated_question_does_not_place_the_pending_order(make_user):
+    uid = make_user("veg")
+    llm = FakeLLM([("tool", "add_to_cart", {"dish_id": "D0001"}), ("tool", "preview_order", {}),
+                   ("text", "Shall I place it?"),
+                   ("text", "Yes, we have kulfi. Want me to also add a dessert?"),
+                   ("tool", "place_order", {"confirmation_id": "x"}), ("text", "Which dessert?")])
+    g = Genie(client=llm, fallbacks=[])
+    run(g, uid, "masala dosa please")
+    run(g, uid, "do you have desserts too?")
+    ev = run(g, uid, "sure")
+    assert not any(e["type"] == "order" for e in ev)
+    assert _llm_calls(ev) >= 1                      # "sure" went to the model, not the fast path
+    assert not all(r["ok"] for r in results(ev, "place_order"))
+
+
+def test_yes_after_the_preview_prompt_still_places(make_user):
+    uid = make_user("veg")
+    g = Genie(client=FakeLLM([]), fallbacks=[])
+    from app.mcp_server import run_tool
+    run_tool(uid, "add_to_cart", {"dish_id": "D0001"})
+    run(g, uid, "place the order")
+    assert results(run(g, uid, "sure"), "place_order")[0]["ok"]
+
+
+def test_expired_preview_does_not_carry_the_old_yes(make_user, monkeypatch):
+    import time
+    from app import commerce as C
+    from app.mcp_server import run_tool
+    uid = make_user("nonveg")
+    run_tool(uid, "add_to_cart", {"dish_id": "D0001"})
+    g = Genie(client=FakeLLM([]), fallbacks=[])
+    monkeypatch.setattr(C, "CONFIRMATION_TTL_SECONDS", 0)
+    run(g, uid, "place the order")
+    time.sleep(1.1)
+    ev = run(g, uid, "yes")                          # expired: a fresh preview is shown instead
+    assert results(ev, "preview_order")[0]["ok"]
+    assert g.state(uid, "c").pending.yes_count == 0
+
+
+def test_no_to_a_preview_replies_and_drops_it(make_user):
+    from app.mcp_server import run_tool
+    uid = make_user("veg")
+    run_tool(uid, "add_to_cart", {"dish_id": "D0001"})
+    g = Genie(client=FakeLLM([]), fallbacks=[])
+    run(g, uid, "place the order")
+    ev = run(g, uid, "no")
+    assert "won't place" in _text(ev)
+    assert not [m for m in g.state(uid, "c").messages if m["role"] == "assistant" and not m.get("content")
+                and not m.get("tool_calls")]
+
+
+def _place(g, uid, dish="D0001"):
+    from app.mcp_server import run_tool
+    run_tool(uid, "add_to_cart", {"dish_id": dish})
+    run(g, uid, "place the order")
+    return results(run(g, uid, "yes"), "place_order")[0]["result"]["order_id"]
+
+
+def test_cancel_with_an_order_id_is_not_a_no_to_the_pending_preview(make_user):
+    from app.mcp_server import run_tool
+    uid = make_user("veg")
+    g = Genie(client=FakeLLM([]), fallbacks=[])
+    oid = _place(g, uid)
+    run_tool(uid, "add_to_cart", {"dish_id": "D0003"})
+    run(g, uid, "place the order")                   # a new preview is pending
+    ev = run(g, uid, f"cancel order {oid}")
+    assert results(ev, "cancel_order")[0]["ok"]
+
+
+def test_cancel_the_order_during_a_preview_never_cancels_a_placed_order(make_user):
+    from app.mcp_server import run_tool
+    uid = make_user("veg")
+    g = Genie(client=FakeLLM([]), fallbacks=[])
+    _place(g, uid)
+    run_tool(uid, "add_to_cart", {"dish_id": "D0003"})
+    run(g, uid, "place the order")
+    ev = run(g, uid, "cancel the order")
+    assert not results(ev, "cancel_order") and g.state(uid, "c").pending is None
+    assert "won't place" in _text(ev)
+
+
+def test_spend_cap_ignores_non_money_numbers():
+    for t in ["something under 30 minutes", "up to 10 people", "within 15 mins", "max 5 items", "under 2 hours"]:
+        assert parse_spend_cap(t) is None, t
+    assert parse_spend_cap("under 300") == 300 and parse_spend_cap("budget 500") == 500
+    assert parse_spend_cap("under ₹250") == 250 and parse_spend_cap("Rs 400 tak") == 400
+    assert parse_spend_cap("400 tak") == 400
+
+
+def test_cancel_my_order_with_several_open_orders_asks_which(make_user):
+    uid = make_user("veg")
+    g = Genie(client=FakeLLM([]), fallbacks=[])
+    a, b = _place(g, uid), _place(g, uid, "D0003")
+    ev = run(g, uid, "cancel my order")
+    assert not results(ev, "cancel_order")
+    reply = _text(ev)
+    assert a in reply and b in reply and "which" in reply.lower()
+    assert results(run(g, uid, f"cancel order {a}"), "cancel_order")[0]["ok"]
+
+
+def test_cancel_my_order_with_one_open_order_names_it(make_user):
+    uid = make_user("veg")
+    g = Genie(client=FakeLLM([]), fallbacks=[])
+    a = _place(g, uid)
+    ev = run(g, uid, "cancel my order")
+    assert results(ev, "cancel_order")[0]["ok"] and a in _text(ev)
+    assert not results(run(g, uid, "cancel my order"), "cancel_order")
+
+
+def test_non_integer_quantity_is_a_tool_error_not_a_crash(make_user):
+    uid = make_user("veg")
+    llm = FakeLLM([("tool", "add_to_cart", {"dish_id": "D0001", "quantity": "two"}), ("text", "Sorry, how many?")])
+    ev = run(Genie(client=llm, fallbacks=[]), uid, "dosa under 900")
+    assert not results(ev, "add_to_cart")[0]["ok"]
+    assert not any(e["type"] == "error" for e in ev)
+
+
+def test_no_followed_by_a_request_goes_to_the_model_and_places_nothing(make_user):
+    from app.mcp_server import run_tool
+    uid = make_user("veg")
+    run_tool(uid, "add_to_cart", {"dish_id": "D0001"})
+    llm = FakeLLM([("tool", "add_to_cart", {"dish_id": "D0003"}), ("text", "Added a second item.")])
+    g = Genie(client=llm, fallbacks=[])
+    run(g, uid, "place the order")
+    ev = run(g, uid, "no, add D0003")
+    assert _llm_calls(ev) >= 1 and results(ev, "add_to_cart")[0]["ok"]
+    assert not results(ev, "place_order") and "won't place" not in _text(ev)
+    assert {"D0001", "D0003"} <= {i["dish_id"] for i in run_tool(uid, "view_cart", {})["items"]}
+
+
+def test_bare_negations_keep_the_instant_reply(make_user):
+    from app.agent.fastpath import plan
+    for t in ["no", "nahi", "don't place it", "cancel it", "not now", "No."]:
+        assert plan(t, pending=True, was_negative=True)[0] == "none", t
+    assert plan("no, add a coke", pending=True, was_negative=True) is None

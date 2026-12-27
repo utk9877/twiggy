@@ -12,7 +12,8 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app import guardrails as G
@@ -42,6 +43,11 @@ class CommerceError(Exception):
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _short(value, n: int = 40) -> str:
+    """An id echoed in an error message, capped so a huge input is not reflected back."""
+    return str(value)[:n]
 
 
 def _aware(dt: datetime) -> datetime:
@@ -121,10 +127,6 @@ def _query_terms_split(query: str | None) -> tuple[list[str], list[str]]:
     return terms, ignored
 
 
-def _query_terms(query: str | None) -> list[str]:
-    return _query_terms_split(query)[0]
-
-
 def _score(terms: list[str], *fields: str) -> int:
     hay = " ".join(fields).lower()
     return sum(1 for t in terms if t in hay)
@@ -166,7 +168,7 @@ def search_restaurants(s: Session, user: User, *, query: str | None = None, cuis
                        min_rating: float | None = None, max_eta_minutes: int | None = None,
                        include_closed: bool = False, limit: int = 10) -> SearchRestaurantsResult:
     city_n = _city_for(user, city)
-    terms = _query_terms(query)
+    terms = _query_terms_split(query)[0]
     out: list[RestaurantSummary] = []
     for r in _load_restaurants(s, city_n):
         if not include_closed and not r.is_open:
@@ -197,7 +199,7 @@ def search_restaurants(s: Session, user: User, *, query: str | None = None, cuis
 def _get_restaurant(s: Session, restaurant_id: str) -> Restaurant:
     r = s.get(Restaurant, (restaurant_id or "").strip().upper())
     if r is None:
-        raise CommerceError("RESTAURANT_NOT_FOUND", f"No restaurant with id {restaurant_id!r}")
+        raise CommerceError("RESTAURANT_NOT_FOUND", f"No restaurant with id {_short(restaurant_id)!r}")
     return r
 
 
@@ -331,7 +333,7 @@ def view_cart(s: Session, user: User) -> Cart:
             warnings.append(f"Unsafe item will be refused at checkout: {reason}")
     if subtotal > HIGH_VALUE_THRESHOLD:
         warnings.append(f"Total ₹{subtotal} is above ₹{HIGH_VALUE_THRESHOLD}: needs a second explicit confirmation.")
-    if user.budget and subtotal > user.budget:
+    if user.budget is not None and subtotal > user.budget:
         warnings.append(f"Total ₹{subtotal} is above your default budget of ₹{user.budget}.")
     single = len(rests) == 1
     return Cart(restaurant_id=rests[0].id if single else None,
@@ -358,13 +360,16 @@ def _check_dish_allowed(user: User, dish: Dish) -> None:
     reason = G.allergen_violation(user.allergens, dish)
     if reason:
         raise CommerceError("ALLERGEN_VIOLATION", reason)
+    if dish.restaurant.city != user.city:
+        raise CommerceError("WRONG_CITY", f"{dish.restaurant.name} is in {dish.restaurant.city}; this restaurant "
+                                          f"doesn't deliver to {user.city}.")
 
 
 def add_to_cart(s: Session, user: User, dish_id: str, quantity: int = 1, replace_cart: bool = False) -> CartUpdate:
     dish = s.get(Dish, (dish_id or "").strip().upper())
     if dish is None:
-        raise CommerceError("DISH_NOT_FOUND", f"No dish with id {dish_id!r}")
-    if quantity < 1 or quantity > MAX_QTY_PER_ITEM:
+        raise CommerceError("DISH_NOT_FOUND", f"No dish with id {_short(dish_id)!r}")
+    if isinstance(quantity, bool) or quantity < 1 or quantity > MAX_QTY_PER_ITEM:
         raise CommerceError("BAD_QUANTITY", f"quantity must be between 1 and {MAX_QTY_PER_ITEM}")
     _check_dish_allowed(user, dish)
     rows = _cart_rows(s, user)
@@ -390,7 +395,7 @@ def update_cart_item(s: Session, user: User, dish_id: str, quantity: int) -> Car
     row = s.scalar(select(CartItem).where(CartItem.user_id == user.id,
                                           CartItem.dish_id == (dish_id or "").strip().upper()))
     if row is None:
-        raise CommerceError("NOT_IN_CART", f"{dish_id} is not in the cart")
+        raise CommerceError("NOT_IN_CART", f"{_short(dish_id)} is not in the cart")
     if quantity < 0 or quantity > MAX_QTY_PER_ITEM:
         raise CommerceError("BAD_QUANTITY", f"quantity must be between 0 and {MAX_QTY_PER_ITEM}")
     name = row.dish.name
@@ -431,8 +436,8 @@ def preview_order(s: Session, user: User) -> OrderPreview:
     reasons = []
     if cart.total > HIGH_VALUE_THRESHOLD:
         reasons.append(f"total ₹{cart.total} is above ₹{HIGH_VALUE_THRESHOLD}")
-    if user.budget and cart.total > user.budget:
-        reasons.append(f"total ₹{cart.total} is above the user's budget of ₹{user.budget}")
+    if user.budget is not None and cart.total > user.budget:
+        reasons.append(f"total ₹{cart.total} is above your budget of ₹{user.budget}")
     now = _now()
     conf = Confirmation(id="cnf_" + secrets.token_urlsafe(12), user_id=user.id, cart_fingerprint=_fingerprint(user, rows),
                         total=cart.total, requires_extra_ack=bool(reasons), created_at=now,
@@ -463,18 +468,22 @@ def place_order(s: Session, user: User, confirmation_id: str, acknowledge_high_v
     if _aware(conf.expires_at) < _now():
         raise CommerceError("CONFIRMATION_EXPIRED", "This confirmation_id has expired. Call preview_order again "
                                                     "and re-confirm with the user.")
+    now = _now()
+    # Claim before reading the cart, atomically: of concurrent calls on one confirmation only one UPDATE matches, so
+    # a loser sees CONFIRMATION_USED rather than an emptied cart. Later refusals roll the claim back with the session.
+    if s.execute(update(Confirmation).where(Confirmation.id == conf.id, Confirmation.used_at.is_(None))
+                 .values(used_at=now)).rowcount != 1:
+        raise CommerceError("CONFIRMATION_USED", "This confirmation_id was already used. Call preview_order again.")
     rows = _cart_rows(s, user)
     _validate_cart_for_checkout(user, rows)
     if _fingerprint(user, rows) != conf.cart_fingerprint:
         raise CommerceError("CART_CHANGED", "The cart changed after the preview. Call preview_order again and "
                                             "re-confirm with the user.")
-    if conf.requires_extra_ack and not acknowledge_high_value:
+    if conf.requires_extra_ack and acknowledge_high_value is not True:
         raise CommerceError("SECOND_CONFIRMATION_REQUIRED",
                             f"Total ₹{conf.total} needs a second explicit confirmation from the user (above "
                             f"₹{HIGH_VALUE_THRESHOLD} or above budget). Ask again, then pass acknowledge_high_value=true.")
     cart = view_cart(s, user)
-    now = _now()
-    conf.used_at = now
     from app.groups import mark_ordered  # local import: groups builds on this module
     orders: list[Order] = []
     # One checkout, one confirmation: each restaurant in the cart becomes its own order. Extra orders get a
@@ -499,7 +508,10 @@ def place_order(s: Session, user: User, confirmation_id: str, acknowledge_high_v
         mark_ordered(s, user, order)
         orders.append(order)
     s.execute(delete(CartItem).where(CartItem.user_id == user.id))
-    s.flush()
+    try:
+        s.flush()
+    except IntegrityError as e:  # lost a race on orders.confirmation_id
+        raise CommerceError("CONFIRMATION_USED", "This confirmation_id was already used.") from e
     first = orders[0]
     msg = f"Order {first.id} placed with {first.restaurant.name if first.restaurant else first.restaurant_id}. " \
           f"ETA ~{first.eta_minutes} min."
@@ -591,13 +603,14 @@ def _get_order(s: Session, user: User, order_id: str) -> Order:
     order = s.scalar(select(Order).where(Order.id == (order_id or "").strip().upper(), Order.user_id == user.id)
                      .options(selectinload(Order.items), selectinload(Order.events), selectinload(Order.restaurant)))
     if order is None:
-        raise CommerceError("ORDER_NOT_FOUND", f"No order {order_id!r} for this user")
+        raise CommerceError("ORDER_NOT_FOUND", f"No order {_short(order_id)!r} for this user")
     return order
 
 
 def track_order(s: Session, user: User, order_id: str | None = None) -> OrderOut:
     if not order_id:
-        latest = s.scalar(select(Order.id).where(Order.user_id == user.id).order_by(Order.placed_at.desc()))
+        latest = s.scalar(select(Order.id).where(Order.user_id == user.id)
+                       .order_by(Order.placed_at.desc(), Order.id.desc()))
         if latest is None:
             raise CommerceError("ORDER_NOT_FOUND", "This user has no orders yet")
         order_id = latest
@@ -622,7 +635,7 @@ def cancel_order(s: Session, user: User, order_id: str) -> OrderOut:
 
 
 def list_orders(s: Session, user: User, limit: int = 10) -> OrderList:
-    orders = list(s.scalars(select(Order).where(Order.user_id == user.id).order_by(Order.placed_at.desc()).limit(limit)
+    orders = list(s.scalars(select(Order).where(Order.user_id == user.id).order_by(Order.placed_at.desc(), Order.id.desc()).limit(limit)
                             .options(selectinload(Order.items), selectinload(Order.events),
                                      selectinload(Order.restaurant))))
     for o in orders:
@@ -642,7 +655,7 @@ def advance_all_active(s: Session) -> list[str]:
 
 
 def usual_orders(s: Session, user: User, limit: int = 3) -> list[dict]:
-    """Preference memory (G2): the user's most frequently ordered dishes."""
+    """Preference memory: the user's most frequently ordered dishes."""
     rows = s.execute(select(OrderItem.dish_id, OrderItem.name, Order.restaurant_id)
                      .join(Order, Order.id == OrderItem.order_id)
                      .where(Order.user_id == user.id, Order.status != "CANCELLED")).all()

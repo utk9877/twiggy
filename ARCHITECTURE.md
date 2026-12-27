@@ -82,7 +82,9 @@ commerce module**.
 7. **Fast paths** (`agent/fastpath.py`): a whole message that is "yes"/"no" to a pending preview, "place the
    order", "track my order", "cancel my order" or "show my cart" is answered without the LLM. The tool runs
    through the same `_exec` (policy gate, commerce rules) and both the call and the reply are written into the
-   history, so later model turns know what happened. Anything with more in it goes to the model.
+   history, so later model turns know what happened. Anything with more in it goes to the model ("no, make it
+   two" drops the preview and goes to the model as an edit). A yes counts only as the answer to the preview
+   prompt itself, and "cancel my order" with several open orders lists them and asks which.
 8. **Page load**: `GET /api/bootstrap` returns profile, cart, open group order, the order to keep tracking and
    suggestions in one round trip.
 
@@ -122,8 +124,10 @@ so ids can't be probed). Tests cover both (`test_orders_are_isolated`, `test_con
 |---|---|---|
 | ETA = prep + travel | `geo.py` | haversine(restaurant, user) × 1.3 road factor at 20 km/h + 5 min pickup. Dish ETA uses its prep time; cart ETA uses the slowest item; restaurant ETA uses its fastest dish that fits the user |
 | Closed restaurants can't take orders | `commerce._check_dish_allowed` | enforced in `add_to_cart`, `update_cart_item`, `preview_order`, `place_order`; closed ones are hidden from search unless `include_closed` |
+| Only restaurants in the user's city | `commerce._check_dish_allowed` | `WRONG_CITY` on every add path (REST, MCP, group link) and at checkout |
+| One order per confirmation, even under double clicks | `commerce.place_order` | the confirmation is claimed with a conditional `UPDATE … WHERE used_at IS NULL`; a parallel second call gets `CONFIRMATION_USED`. `acknowledge_high_value` must be a real boolean |
 | Diet | `guardrails.diet_violation` | veg: only `veg`; jain: `veg` and `jain_friendly`; eggetarian: `veg` or `egg`; unknown labels fall back to the strict veg rule |
-| Allergens | `guardrails.dish_allergens` | dataset allergens, plus a conservative name backstop (prawn/crab, so shellfish; chikki, so peanut; egg dishes, so egg) |
+| Allergens | `guardrails.normalize_allergens`, `guardrails.dish_allergens` | user words map to dataset tags by pattern ("nuts" → peanut and tree nut, prawns/fish/seafood → shellfish, soya → soy); a word with no tag (e.g. "mustard") is kept and blocks dishes whose name contains it, never dropped or rejected. Dishes: dataset allergens plus a conservative name backstop (prawn/crab, so shellfish; chikki, so peanut; egg dishes, so egg) |
 | Confirmation | `commerce.preview_order` / `place_order` | id minted server-side, single use, 10-minute TTL, bound to a cart fingerprint; a cart change voids it |
 | Above ₹2,000 or above the profile budget | `commerce.place_order` | the preview sets `requires_extra_confirmation`; `place_order` refuses without `acknowledge_high_value=true` |
 | Injected restaurant text | `guardrails.sanitize_untrusted_text` | instruction-like sentences are removed and `description_flagged=true` is set. No tool can change the address, skip confirmation or override `is_open`, so even text that slips through can't act |

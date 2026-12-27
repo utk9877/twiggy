@@ -122,3 +122,27 @@ def test_versioned_assets_are_immutable(client):
     assert "immutable" in client.get(url).headers["cache-control"]
     assert client.get("/static/app.js").headers["cache-control"] == "no-cache"
     assert client.get("/").headers["cache-control"] == "no-cache"
+
+
+def test_rest_strict_flags_and_limits(client):
+    tok = token(client)
+    h = {"authorization": f"Bearer {tok}"}
+    assert client.post("/api/orders", headers=h, json={"confirmation_id": "c", "acknowledge_high_value": "yes"}
+                       ).status_code == 422
+    assert client.post("/api/cart/items", headers=h, json={"dish_id": "D0001", "quantity": True}).status_code == 422
+    assert client.get("/api/dishes?limit=0", headers=h).status_code == 422
+    assert client.get("/api/restaurants?limit=-1", headers=h).status_code == 422
+
+
+def test_mcp_strict_ack_and_truncated_ids(client):
+    tok = token(client)
+    bad = tool(client, tok, "place_order", {"confirmation_id": "c", "acknowledge_high_value": "yes"})
+    assert bad["isError"]
+    big = tool(client, tok, "add_to_cart", {"dish_id": "X" * 100000})
+    assert big["isError"] and len(big["content"][0]["text"]) < 300
+
+
+def test_quantity_accepts_numeric_strings_but_not_booleans(client):
+    h = {"authorization": f"Bearer {token(client)}"}
+    assert client.post("/api/cart/items", headers=h, json={"dish_id": "D0001", "quantity": "2"}).status_code == 200
+    assert client.post("/api/cart/items", headers=h, json={"dish_id": "D0001", "quantity": False}).status_code == 422

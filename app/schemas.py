@@ -2,9 +2,19 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field
+
+
+def _not_bool(v):
+    if isinstance(v, bool):
+        raise ValueError("quantity must be a number")
+    return v
+
+
+# Accepts 2 or "2" (LLM-driven MCP clients send either) but never true/false, which pydantic would read as 1/0.
+Quantity = Annotated[int, BeforeValidator(_not_bool)]
 
 Diet = Literal["veg", "jain", "eggetarian", "nonveg"]
 OrderStatus = Literal["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED", "CANCELLED"]

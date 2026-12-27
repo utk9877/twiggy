@@ -2,8 +2,6 @@
 enforces them. Nothing here is load-bearing for safety."""
 from __future__ import annotations
 
-import json
-
 
 def _meal(hour: int) -> str:
     if 5 <= hour < 11:
@@ -95,7 +93,3 @@ USER PROFILE (authoritative; never contradict it):
 - local time: {ctx['now_ist']} IST, a good time for {_meal(ctx['hour'])}
 CURRENT CART: {cart_line}
 PENDING CONFIRMATION: {pending}"""
-
-
-def dumps(x) -> str:
-    return json.dumps(x, ensure_ascii=False)

@@ -3,24 +3,30 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import re
+import secrets
 from typing import Any
 
 import anyio
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from openai import APIError, AsyncOpenAI
+from pydantic import BaseModel, EmailStr, Field, StrictBool, field_validator
 from sqlalchemy import select
 from starlette.middleware.cors import CORSMiddleware
 
 from app import commerce as C
 from app import guardrails as G
 from app import groups as GRP
+from app import suggest
+from app.schemas import Quantity
+from app.agent.genie import genie
 from app.auth import bearer_from_header, hash_password, issue_token, revoke_token, user_for_token, verify_password
-from app.config import ENABLE_EVAL_TOKEN, ROOT
+from app.config import ENABLE_EVAL_TOKEN, GROQ_API_KEY, GROQ_BASE_URL, ROOT
 from app.db import session_scope
 from app.geo import CITY_CENTERS, normalize_city
 from app.mcp_server import BearerAuthASGI, mcp, run_tool
@@ -79,31 +85,41 @@ def tool(user_id: int, name: str, **args: Any) -> dict:
 
 
 # --------------------------------------------------------------------------- profile models
-class ProfileIn(BaseModel):
-    diet: str = "nonveg"
-    allergens: list[str] = Field(default_factory=list)
-    city: str = "Bengaluru"
-    budget: int | None = Field(None, ge=0)
-    address: str | None = None
-    name: str | None = None
+class ProfileUpdate(BaseModel):
+    """Every field optional: PUT /api/me changes only what the client sent."""
+    diet: str | None = None
+    allergens: list[str] | None = Field(None, max_length=20)
+    city: str | None = None
+    budget: int | None = Field(None, ge=0, le=1_000_000)
+    address: str | None = Field(None, max_length=255)  # matches users.address
+    name: str | None = Field(None, max_length=120)  # matches users.name
 
     @field_validator("diet")
     @classmethod
-    def _diet(cls, v: str) -> str:
-        return G.normalize_diet(v)
+    def _diet(cls, v: str | None) -> str | None:
+        return None if v is None else G.normalize_diet(v)
 
     @field_validator("allergens")
     @classmethod
-    def _allergens(cls, v: list[str]) -> list[str]:
-        return G.normalize_allergens(v)
+    def _allergens(cls, v: list[str] | None) -> list[str] | None:
+        return None if v is None else G.normalize_allergens(v)
 
     @field_validator("city")
     @classmethod
-    def _city(cls, v: str) -> str:
+    def _city(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
         c = normalize_city(v)
         if c not in CITY_CENTERS:
             raise ValueError(f"city must be one of {', '.join(CITY_CENTERS)}")
         return c
+
+
+class ProfileIn(ProfileUpdate):
+    """A full profile (signup, eval token): unsent fields take these defaults."""
+    diet: str = "nonveg"
+    allergens: list[str] = Field(default_factory=list, max_length=20)
+    city: str = "Bengaluru"
 
 
 class SignupIn(ProfileIn):
@@ -116,12 +132,22 @@ class LoginIn(BaseModel):
     password: str
 
 
-def _apply_profile(u: User, p: ProfileIn) -> None:
-    u.diet, u.allergens, u.city, u.budget = p.diet, p.allergens, p.city, p.budget
-    if p.name is not None:
-        u.name = p.name
-    u.address = p.address or u.address or f"{p.city} city centre"
-    u.lat, u.lng = CITY_CENTERS[p.city]
+def _apply_profile(u: User, p: ProfileUpdate, *, partial: bool = False) -> None:
+    sent = p.model_dump(exclude_unset=partial)
+    for f in ("diet", "allergens", "name"):
+        if sent.get(f) is not None:
+            setattr(u, f, sent[f])
+    if "budget" in sent:
+        u.budget = sent["budget"]
+    moved = sent.get("city") is not None and sent["city"] != u.city
+    if moved:
+        u.city = sent["city"]
+    if sent.get("address"):
+        u.address = sent["address"]
+    elif moved or not u.address:
+        u.address = f"{u.city} city centre"
+    if moved or u.lat is None:
+        u.lat, u.lng = CITY_CENTERS[u.city]
 
 
 # --------------------------------------------------------------------------- auth routes
@@ -167,7 +193,6 @@ def eval_token(body: ProfileIn):
     """Graders' contract: create a fresh user with this profile and return a bearer token for /mcp."""
     if not ENABLE_EVAL_TOKEN:
         raise HTTPException(404, "disabled")
-    import secrets
     with session_scope() as s:
         u = User(email=f"eval-{secrets.token_hex(6)}@eval.twiggy.local", name="Eval user", is_eval=True)
         _apply_profile(u, body)
@@ -182,10 +207,10 @@ def me(uid: int = Depends(current_user_id)):
 
 
 @api.put("/api/me", tags=["auth"])
-def update_me(body: ProfileIn, uid: int = Depends(current_user_id)):
+def update_me(body: ProfileUpdate, uid: int = Depends(current_user_id)):
     with session_scope() as s:
         u = s.get(User, uid)
-        _apply_profile(u, body)
+        _apply_profile(u, body, partial=True)
         s.flush()
         return C.profile(u).model_dump()
 
@@ -195,7 +220,7 @@ def update_me(body: ProfileIn, uid: int = Depends(current_user_id)):
 def restaurants(uid: int = Depends(current_user_id), query: str | None = None, cuisine: str | None = None,
                 city: str | None = None, veg_only: bool = False, max_price: int | None = None,
                 min_rating: float | None = None, max_eta_minutes: int | None = None, include_closed: bool = False,
-                limit: int = 10):
+                limit: int = Query(10, ge=1)):
     return tool(uid, "search_restaurants", query=query, cuisine=cuisine, city=city, veg_only=veg_only,
                 max_price=max_price, min_rating=min_rating, max_eta_minutes=max_eta_minutes,
                 include_closed=include_closed, limit=limit)
@@ -210,7 +235,7 @@ def menu(restaurant_id: str, uid: int = Depends(current_user_id), only_safe: boo
 def dishes(uid: int = Depends(current_user_id), query: str | None = None, city: str | None = None,
            cuisine: str | None = None, max_price: int | None = None, min_rating: float | None = None,
            max_eta_minutes: int | None = None, min_spice: int | None = None, max_spice: int | None = None,
-           sort_by: str = "rating", limit: int = 15):
+           sort_by: str = "rating", limit: int = Query(15, ge=1)):
     return tool(uid, "search_dishes", query=query, city=city, cuisine=cuisine, max_price=max_price,
                 min_rating=min_rating, max_eta_minutes=max_eta_minutes, min_spice=min_spice, max_spice=max_spice,
                 sort_by=sort_by, limit=limit)
@@ -218,17 +243,17 @@ def dishes(uid: int = Depends(current_user_id), query: str | None = None, city: 
 
 class AddItemIn(BaseModel):
     dish_id: str
-    quantity: int = Field(1, ge=1, le=20)
+    quantity: Quantity = Field(1, ge=1, le=20)
     replace_cart: bool = False
 
 
 class QtyIn(BaseModel):
-    quantity: int = Field(ge=0, le=20)
+    quantity: Quantity = Field(ge=0, le=20)
 
 
 class PlaceIn(BaseModel):
     confirmation_id: str
-    acknowledge_high_value: bool = False
+    acknowledge_high_value: StrictBool = False
 
 
 @api.get("/api/cart", tags=["cart"])
@@ -284,7 +309,7 @@ def _sse(event: str, data: Any) -> str:
 
 @api.get("/api/orders/{order_id}/events", tags=["orders"])
 async def order_events(order_id: str, token: str = Query(..., description="EventSource can't send headers")):
-    """G3: live order tracking pushed over Server-Sent Events."""
+    """Live order tracking pushed over Server-Sent Events."""
     def resolve():
         with session_scope() as s:
             u = user_for_token(s, token)
@@ -321,7 +346,6 @@ class ChatIn(BaseModel):
 @api.post("/api/chat", tags=["genie"])
 async def chat(body: ChatIn, uid: int = Depends(current_user_id)):
     """Streams the agent's turn as SSE: text deltas, tool_call / tool_result trace, cart updates, done."""
-    from app.agent.genie import genie
 
     async def stream():
         async for ev in genie.run_turn(uid, body.conversation_id, body.message):
@@ -333,7 +357,6 @@ async def chat(body: ChatIn, uid: int = Depends(current_user_id)):
 
 @api.post("/api/chat/reset", tags=["genie"])
 def chat_reset(body: dict | None = None, uid: int = Depends(current_user_id)):
-    from app.agent.genie import genie
     genie.reset(uid, (body or {}).get("conversation_id", "default"))
     return {"ok": True}
 
@@ -348,7 +371,6 @@ def health():
 def bootstrap(uid: int = Depends(current_user_id)):
     """Everything the chat page needs on load, in one round trip (profile, cart, open group order, the order to
     keep tracking, suggestions) instead of five. From India each round trip to the host costs ~0.3 s."""
-    from app import suggest
     with session_scope() as s:
         user = s.get(User, uid)
         orders = C.list_orders(s, user, limit=5).orders
@@ -361,7 +383,6 @@ def bootstrap(uid: int = Depends(current_user_id)):
 @api.get("/api/suggestions", tags=["genie"])
 def suggestions(uid: int = Depends(current_user_id)):
     """Prompt ideas built from the catalogue for this user (open, safe, real prices). No LLM call."""
-    from app import suggest
     with session_scope() as s:
         user = s.get(User, uid)
         return {"suggestions": suggest.build(s, user)}
@@ -376,8 +397,6 @@ _STT_PROMPT = ("Food order in English or Hinglish, written in Roman script. Word
 async def transcribe(request: Request, uid: int = Depends(current_user_id)):
     """Speech to text for the mic button (Groq Whisper). The browser records audio and posts the raw bytes,
     so voice works in every browser, including ones without the Web Speech API (Brave, Firefox)."""
-    from app.config import GROQ_API_KEY, GROQ_BASE_URL
-    from openai import AsyncOpenAI, APIError
     audio = await request.body()
     if not audio:
         raise HTTPException(400, "No audio received")
@@ -496,15 +515,13 @@ def _page(name: str) -> HTMLResponse:
 
 
 def _build_page(name: str) -> str:
-    import hashlib
-    import re as _re
     html = (WEB / name).read_text()
 
     def stamp(m):
         f = WEB / m.group(2)
         v = hashlib.sha1(f.read_bytes()).hexdigest()[:10] if f.exists() else "0"
         return f'{m.group(1)}/static/{m.group(2)}?v={v}"'
-    return _re.sub(r'((?:src|href)=")/static/([\w.-]+)"', stamp, html)
+    return re.sub(r'((?:src|href)=")/static/([\w.-]+)"', stamp, html)
 
 
 @api.get("/favicon.ico", include_in_schema=False)
