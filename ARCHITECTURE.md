@@ -127,6 +127,9 @@ model sits a **policy layer in code**:
 * **No fake tool results**: if the model writes a tool result as text instead of calling the tool
   (seen with a fallback model), the reply is retracted from the UI and the turn retried once with a
   correction. Unknown tool arguments the model invents are dropped with a note.
+* **No invented dishes**: Genie remembers every dish and restaurant name that real tool results contained.
+  A reply that offers a dish with a price (list item, bold name or table row) outside that set is retracted,
+  and the model is told to search (or, on an ask-only turn, to ask without naming dishes).
 * **A refused order attempt can't leave a false claim**: if the model writes "Placing the order now." and
   then calls `place_order` without a yes, the gate blocks the call and those words are retracted from the
   reply ("add to cart" after a preview is not a yes).

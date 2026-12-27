@@ -9,6 +9,7 @@ tools disabled for that turn, when:
 Everything else is left to the model, whose prompt also allows a clarifying question."""
 from __future__ import annotations
 
+import difflib
 import json
 import re
 from functools import lru_cache
@@ -48,6 +49,10 @@ def clarification_reason(text: str, cart_empty: bool, has_history: bool) -> str 
         return None  # ids, prices, quantities: actionable
     tokens = set(re.findall(r"[a-z]+", t))
     if tokens & _vocab():
+        return None
+    # misspellings ("deserts", "panner", "biriyani") still count as a food signal
+    vocab = sorted(_vocab())
+    if any(difflib.get_close_matches(w, vocab, n=1, cutoff=0.8) for w in tokens if len(w) >= 5):
         return None
     if has_history:
         return None  # a follow-up like "the second one" relies on context; let the model handle it

@@ -252,3 +252,34 @@ def test_long_wait_on_strong_models_falls_back_to_weak_before_failing(make_user)
     assert "hello from the fallback" in "".join(e.get("delta", "") for e in ev if e["type"] == "text")
     assert cl.models[-1] == "openai/gpt-oss-20b" and "openai/gpt-oss-20b" not in cl.models[:2]
     GN._COOLDOWN.clear()
+
+
+INVENTED = "Here are a few:\n- **Chocolate Lava Cake** – Dosa Cafe 8 – ₹250\n- **Mango Kulfi** – Dosa Cafe 8 – ₹150"
+
+
+def test_invented_dishes_are_retracted_and_model_must_search(make_user):
+    """Screenshot bug: 'okay list them' got a list of desserts no tool had returned."""
+    uid = make_user("nonveg", city="Mumbai")
+    llm = FakeLLM([("text", INVENTED), ("tool", "search_dishes", {"query": "dessert"}),
+                   ("text", "Sorry, there are no desserts in Mumbai on Twiggy.")])
+    ev = run(Genie(client=llm, fallbacks=[]), uid, "list some desserts")
+    kinds = [e["type"] for e in ev]
+    assert "retract" in kinds and results(ev, "search_dishes")
+    after = "".join(e["delta"] for e in ev[kinds.index("retract"):] if e["type"] == "text")
+    assert "Lava" not in after and "no desserts" in after
+
+
+def test_ask_only_turn_cannot_list_dishes(make_user):
+    uid = make_user("veg")
+    llm = FakeLLM([("text", "Which do you fancy? " + INVENTED), ("text", "Sweet, spicy or something light?")])
+    ev = run(Genie(client=llm, fallbacks=[]), uid, "surprise me")
+    final = "".join(e["delta"] for e in ev[[e["type"] for e in ev].index("retract"):] if e["type"] == "text")
+    assert "₹" not in final and final.endswith("?")
+
+
+def test_real_dishes_are_not_flagged(make_user):
+    uid = make_user("veg")
+    llm = FakeLLM([("tool", "search_dishes", {"query": "dosa"}), ("text", "- **Mysore Masala Dosa** – ₹343"),
+                   ("text", "should not be needed")])
+    ev = run(Genie(client=llm, fallbacks=[]), uid, "masala dosa options")
+    assert "retract" not in [e["type"] for e in ev]

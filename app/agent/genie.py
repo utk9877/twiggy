@@ -105,6 +105,7 @@ class ConvState:
     messages: list[dict] = field(default_factory=list)
     pending: Pending | None = None
     spend_cap: int | None = None
+    seen_names: set = field(default_factory=set)  # dish/restaurant names that real tool results contained
     turn: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -235,6 +236,7 @@ class Genie:
         yield {"type": "turn_start", "turn": st.turn}
 
         ctx = await anyio.to_thread.run_sync(lambda: _context(uid))
+        st.seen_names |= _collect_names(ctx["cart"]) | _collect_names(ctx["usual"])  # shown in the prompt
         sys_msg = {"role": "system", "content": system_prompt(ctx, st)}
         tools: list[dict] | None = await self.tools()
         # ASK vs ACT, decided in code: an ambiguous request gets one question and no tools this turn.
@@ -242,11 +244,13 @@ class Genie:
         if reason:
             tools = None
             sys_msg["content"] += (f"\n\nTHIS TURN: the request is ambiguous ({reason}). Do not search or order. Ask "
-                                   "exactly ONE short clarifying question (e.g. cuisine/craving, or which dish) and "
-                                   "offer 2-3 example choices. End with a question mark.")
+                                   "exactly ONE short clarifying question (e.g. which cuisine or craving) and offer "
+                                   "2-3 example cuisines or cravings. Do NOT name specific dishes, restaurants or "
+                                   "prices: you have not searched. End with a question mark.")
             yield {"type": "policy", "decision": "ask", "reason": reason}
         final_text = ""
         faked_once = False
+        invented_once = False
         done_tools: list[dict] = []  # successful tool results this turn, for a fallback reply if the LLM fails
         try:
             for _step in range(MAX_STEPS):
@@ -271,6 +275,20 @@ class Genie:
                     yield {"type": "retract"}
                     st.messages.append({"role": "user", "content": "(system) You wrote a tool result as text. "
                                         "Tool results only come from real tool calls. Call the tool now."})
+                    continue
+                unknown = [] if calls or invented_once else _invented_dishes(text_out, st.seen_names)
+                if unknown:
+                    # The reply offers dishes (with prices) that no tool ever returned: made up. Take it back and
+                    # make the model search, or, on an ask-only turn, just ask.
+                    invented_once = True
+                    yield {"type": "retract"}
+                    if final_text:
+                        yield {"type": "text", "delta": final_text}
+                    fix_msg = ("(system) Your reply named dishes that no tool returned: " + ", ".join(unknown[:4])
+                               + ". They may not exist on Twiggy. ")
+                    fix_msg += ("Ask your one question without naming dishes or prices." if tools is None else
+                                "Call search_dishes now and list only dishes it returns (if it returns none, say so).")
+                    st.messages.append({"role": "user", "content": fix_msg})
                     continue
                 assistant: dict[str, Any] = {"role": "assistant", "content": text_out or None}
                 if calls:
@@ -360,6 +378,7 @@ class Genie:
         # state transitions
         if result["ok"]:
             data = result["result"]
+            st.seen_names |= _collect_names(data)
             if name == "preview_order":
                 sig = json.dumps([(i["dish_id"], i["quantity"]) for i in data["cart"]["items"]])
                 prev = st.pending
@@ -489,6 +508,50 @@ class LLMQuotaError(RuntimeError):
 
 
 _COOLDOWN: dict[str, float] = {}  # model -> monotonic time its long rate limit resets
+
+_NOT_DISHES = {"total", "subtotal", "grand total", "delivery", "delivery fee", "budget", "eta", "price", "cart",
+               "your cart", "order", "preview", "items", "item", "amount", "limit", "cap", "max", "under"}
+
+
+def _norm_name(n: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"\s*\([^)]*\)\s*$", "", n.lower())).strip(" *_.:-–—")
+
+
+def _collect_names(data: Any) -> set:
+    """Every dish / restaurant name inside a tool result (normalised)."""
+    out: set = set()
+    if isinstance(data, dict):
+        for k, v in data.items():
+            if k in ("name", "restaurant_name") and isinstance(v, str):
+                out.add(_norm_name(v))
+            else:
+                out |= _collect_names(v)
+    elif isinstance(data, list):
+        for v in data:
+            out |= _collect_names(v)
+    return out
+
+
+def _invented_dishes(text: str, seen: set) -> list[str]:
+    """Names offered with a price (list items, bold names, table rows) that no tool result contained."""
+    found = []
+    for line in text.splitlines():
+        if not re.search(r"(₹|rs\.?\s?)\s?\d", line, re.I):
+            continue
+        bold = re.findall(r"\*\*(.+?)\*\*", line)
+        if not bold and not re.match(r"^\s*(?:[-*•]|\d+[.)]|\|)", line):
+            continue  # an ordinary sentence that mentions a price, not an item being offered
+            cand = bold[0]
+        else:
+            s = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", line.strip().strip("|"))
+            cand = re.split(r"\s[–—-]\s|:|,|\||\s\(?₹", s)[0]
+        cand = _norm_name(re.sub(r"^\d+\s*[x×]\s*", "", cand.strip()))
+        if len(re.findall(r"[a-z]", cand)) < 3 or cand in _NOT_DISHES or re.match(r"^(total|eta|delivery)\b", cand):
+            continue
+        if cand in seen or any(len(s) >= 4 and (s in cand or cand in s) for s in seen):
+            continue
+        found.append(cand)
+    return found
 
 
 def _fallback_reply(done: list[dict]) -> str:
