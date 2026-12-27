@@ -147,6 +147,7 @@ Interactive docs at `/docs`.
 | M5 | Guardrails in code: allergens, diet, ask again above ₹2,000, ignore injected text | ✅ commerce layer + Genie policy layer (see below) |
 | M6 | Eval script: ≥25 intents end to end; success, violations, tool calls, latency, cost | ✅ 25 intents: 25/25 success, 0 constraint violations (details below) |
 | UX | Tap to choose: dishes Genie mentions become cards with **Add to cart** and **Order now** | ✅ cards are built from the real search results (never parsed from the model's text), so every button points at a real, safe dish; **Order now** adds it and shows the preview card, and placing still takes a click on **Yes** (two above ₹2,000 or the budget) |
+| UX | **Review & order** from the cart panel | ✅ Genie reviews the cart, calls `preview_order` and lists every issue (over budget and by how much, above ₹2,000, separate deliveries, warnings); the preview card shows the server's warnings too; the usual one or two yeses place it. If Genie is out of quota, the button shows the preview straight from the cart |
 | G1 | Streaming replies with a readable tool-call trace | ✅ SSE; each call is an expandable chip (ok / refused / blocked by policy) |
 | G2 | Preference memory from past orders | ✅ "usual orders" fed to Genie each turn ("your usual from …?") |
 | G3 | Live order tracking pushed into the chat | ✅ SSE `/api/orders/{id}/events`, timeline panel and chat notes |

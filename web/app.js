@@ -215,12 +215,28 @@ function renderCart(cart) {
       <button data-d="${i.dish_id}" data-q="${i.quantity + 1}">+</button></div></div>`).join("") +
     `<div class="totals"><span>Total</span><span>₹${cart.total}</span></div>` +
     cart.warnings.filter((w) => !w.startsWith("Dishes from")).map((w) => `<div class="warn">⚠ ${esc(w)}</div>`).join("") +
-    `<div class="small muted" style="margin-top:10px">Ask Genie to “place the order” to get a preview.</div>` + groupBox(cart);
+    `<button class="btn btn-primary review-btn" id="review-order">Review &amp; order</button>` +
+    `<div class="small muted" style="margin-top:6px">Genie checks the cart (budget, allergies, deliveries) and shows a preview. Nothing is placed until you say yes.</div>` + groupBox(cart);
   wireGroupBox();
   $$(".qty button", el).forEach((b) => b.onclick = async () => {
     try { const r = await api(`/api/cart/items/${b.dataset.d}`, { method: "PATCH", body: { quantity: Number(b.dataset.q) } }); renderCart(r.cart); }
     catch (e) { alert(e.message); }
   });
+  const rv = $("#review-order");
+  if (rv) rv.onclick = reviewCart;
+}
+// Cart-side checkout: Genie reviews the cart and previews it; if Genie is unavailable, preview directly.
+const REVIEW_MSG = "Review my cart and show me the order preview. Warn me about anything: budget, the ₹2,000 limit, allergies or diet, closed restaurants, separate deliveries.";
+async function reviewCart() {
+  if (state.busy) return;
+  show("chat");
+  const ok = await send(REVIEW_MSG);
+  const last = [...$$("#messages .msg.bot")].pop();
+  if (!ok && !(last && $(".preview-card", last))) {
+    const bot = addMsg("bot", md("Genie couldn't answer just now, so here's the preview straight from your cart. The same checks apply: nothing is placed until you confirm."));
+    const box = document.createElement("div"); box.className = "dish-options"; bot.appendChild(box);
+    await directPreview(box);
+  }
 }
 
 // ------------------------------------------------------------------ tracking (SSE, G3)
@@ -288,7 +304,7 @@ function toolLabel(name, args) {
 }
 
 async function send(text) {
-  if (state.busy || !text.trim()) return;
+  if (state.busy || !text.trim()) return false;
   state.busy = true; $("#send").disabled = true;
   addMsg("user", esc(text));
   const bot = addMsg("bot", '<span class="typing"></span>');
@@ -356,6 +372,7 @@ async function send(text) {
     const u = new SpeechSynthesisUtterance(full.replace(/[*`#]/g, "")); u.lang = "en-IN"; speechSynthesis.speak(u);
   }
   state.busy = false; $("#send").disabled = false; $("#chat-input").focus();
+  return !errorText;
 }
 const loadOrdersQuiet = () => loadOrders().catch(() => {});
 
@@ -369,6 +386,7 @@ function previewHTML(p, extraNote) {
     `<div class="total"><span>Total</span><span>₹${p.cart.total}</span></div>` +
     `<div class="meta">${multi ? "Each arrives separately; last one in ~" : "ETA "}${p.cart.eta_minutes} min · deliver to ${esc(p.deliver_to)}</div>` +
     (p.requires_extra_confirmation ? `<div class="warn">${esc(p.extra_confirmation_reasons.join("; "))}: ${extraNote}</div>` : "") +
+    (p.cart.warnings || []).filter((w) => !/above ₹|budget/i.test(w)).map((w) => `<div class="warn">⚠ ${esc(w)}</div>`).join("") +
     `<div class="actions"><button class="btn btn-primary btn-sm yes">Yes, place it</button><button class="btn btn-ghost btn-sm no">No</button></div>` +
     `<div class="small pv-status"></div>`;
 }
