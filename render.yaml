@@ -1,10 +1,12 @@
-# Render Blueprint: one web service (Docker) + a free Postgres.
-# Dashboard -> New -> Blueprint -> pick this repo. Then set GROQ_API_KEY in the service's Environment.
+# Render Blueprint: one web service (Docker) + a free Postgres, both in Singapore (closest Render region to India;
+# the service and database must share a region). Dashboard -> New -> Blueprint -> pick this repo, enter GROQ_API_KEY.
+# Render allows one free Postgres per workspace: delete an older free database first.
 services:
   - type: web
     name: twiggy-genie
     runtime: docker
     plan: free
+    region: singapore
     healthCheckPath: /health
     envVars:
       - key: DATABASE_URL
@@ -22,5 +24,6 @@ services:
 databases:
   - name: twiggy-db
     plan: free
+    region: singapore
     databaseName: twiggy
     user: twiggy
