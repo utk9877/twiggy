@@ -126,6 +126,13 @@ model sits a **policy layer in code**:
 * **No fake tool results**: if the model writes a tool result as text instead of calling the tool
   (seen with a fallback model), the reply is retracted from the UI and the turn retried once with a
   correction. Unknown tool arguments the model invents are dropped with a note.
+* **A refused order attempt can't leave a false claim**: if the model writes "Placing the order now." and
+  then calls `place_order` without a yes, the gate blocks the call and those words are retracted from the
+  reply ("add to cart" after a preview is not a yes).
+* **Tap to choose** (web UI): dishes from this turn's search results that the reply mentions become cards.
+  **Order now** goes straight to the commerce API (`add_to_cart`, then `preview_order`) and shows the
+  preview; the click on **Yes** sends that preview's `confirmation_id` to `place_order`, so the same
+  server-side rules apply without the LLM in the loop.
 * **Profile budget is soft, stated cap is hard**: going over the profile budget only triggers the
   second confirmation; a limit the user states in the chat is enforced on every cart edit.
 * **Token budget** (`agent/compact.py`): tool schemas are compacted and the model sees a trimmed

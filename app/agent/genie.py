@@ -261,9 +261,21 @@ class Genie:
                 final_text += text_out
                 if not calls:
                     break
+                blocked_place = False
                 for c in calls:
                     async for ev in self._exec(uid, st, c, stats):
+                        if (ev["type"] == "tool_result" and ev["name"] == "place_order"
+                                and ev.get("blocked_by") == "genie_policy"):
+                            blocked_place = True
                         yield ev
+                if blocked_place and text_out.strip():
+                    # The model announced "Placing the order now." but the policy refused: take those words back
+                    # so the user never reads a claim that didn't happen.
+                    final_text = final_text[:len(final_text) - len(text_out)]
+                    assistant["content"] = None
+                    yield {"type": "retract"}
+                    if final_text:
+                        yield {"type": "text", "delta": final_text}
             else:
                 msg = "\n\n(I stopped after too many steps. Could you tell me a bit more about what you'd like?)"
                 st.messages.append({"role": "assistant", "content": msg})

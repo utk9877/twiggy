@@ -47,7 +47,10 @@ async function api(path, opts = {}) {
   });
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && state.token) { logout(); throw new Error("Session expired"); }
-  if (!res.ok) throw new Error(data.message || (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail)) || res.statusText);
+  if (!res.ok) {
+    const err = new Error(data.message || (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail)) || res.statusText);
+    err.code = data.code; throw err;
+  }
   return data;
 }
 
@@ -283,7 +286,7 @@ async function send(text) {
   const bot = addMsg("bot", '<span class="typing"></span>');
   const bubble = $(".bubble", bot), trace = $(".trace", bot);
   let full = "", errorText = "";
-  const calls = {};
+  const calls = {}, seen = new Map();
   try {
     const res = await fetch("/api/chat", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${state.token}` },
       body: JSON.stringify({ message: text, conversation_id: state.conv }) });
@@ -313,6 +316,8 @@ async function send(text) {
             $(".badge", det).textContent = d.ok ? "ok" : (d.blocked_by === "genie_policy" ? "blocked by policy" : "refused");
             $("pre", det).textContent = d.ok ? JSON.stringify(d.result, null, 2) : d.error;
           }
+          if (d.ok && (d.name === "search_dishes" || d.name === "get_menu"))
+            (d.result.dishes || []).filter((x) => x.safe_for_you).forEach((x) => seen.set(x.id, x));
         } else if (d.type === "cart") renderCart(d.cart);
         else if (d.type === "preview") showPreview(bot, d.preview);
         else if (d.type === "order") { track(d.order.order_id); loadOrdersQuiet(); }
@@ -332,6 +337,8 @@ async function send(text) {
     }
   } catch (e) { errorText = e.message; }
   bubble.innerHTML = md(full) || (errorText ? "" : "(no reply)");
+  const opts = full ? pickOptions(full, seen) : [];
+  if (opts.length && !$(".preview-card", bot)) showDishOptions(bot, opts);
   if (errorText) {
     const n = systemNote(esc(errorText));
     n.classList.add("error-msg");
@@ -344,18 +351,118 @@ async function send(text) {
 }
 const loadOrdersQuiet = () => loadOrders().catch(() => {});
 
-function showPreview(bot, p) {
-  const c = document.createElement("div");
-  c.className = "preview-card";
-  c.innerHTML = `<div class="eyebrow">Order preview · ${esc(p.cart.restaurant_name)}</div>` +
+function previewHTML(p, extraNote) {
+  return `<div class="eyebrow">Order preview · ${esc(p.cart.restaurant_name)}</div>` +
     p.cart.items.map((i) => `<div class="line"><span>${i.quantity} × ${esc(i.name)}</span><span>₹${i.line_total}</span></div>`).join("") +
     `<div class="total"><span>Total</span><span>₹${p.cart.total}</span></div>` +
     `<div class="meta">ETA ${p.cart.eta_minutes} min · deliver to ${esc(p.deliver_to)}</div>` +
-    (p.requires_extra_confirmation ? `<div class="warn">${esc(p.extra_confirmation_reasons.join("; "))}: Genie will ask you twice.</div>` : "") +
-    `<div class="actions"><button class="btn btn-primary btn-sm yes">Yes, place it</button><button class="btn btn-ghost btn-sm no">No</button></div>`;
+    (p.requires_extra_confirmation ? `<div class="warn">${esc(p.extra_confirmation_reasons.join("; "))}: ${extraNote}</div>` : "") +
+    `<div class="actions"><button class="btn btn-primary btn-sm yes">Yes, place it</button><button class="btn btn-ghost btn-sm no">No</button></div>` +
+    `<div class="small pv-status"></div>`;
+}
+// Preview created by Genie: the buttons answer Genie in the chat (its code-level gate checks the yes).
+function showPreview(bot, p) {
+  const c = document.createElement("div");
+  c.className = "preview-card";
+  c.innerHTML = previewHTML(p, "Genie will ask you twice.");
   bot.appendChild(c);
   $(".yes", c).onclick = () => send("yes");
   $(".no", c).onclick = () => send("no, don't place it");
+}
+
+// ------------------------------------------------------------------ pick a dish without typing
+// Cards come from the real search results of this turn (never from the model's text), limited to the dishes
+// the reply actually mentions, so every button points at a real, safe dish id.
+function pickOptions(text, seen) {
+  const t = text.toLowerCase(), strip = (n) => n.toLowerCase().replace(/\s*\([^)]*\)\s*$/, "");
+  const count = (hay, needle) => hay.split(needle).length - 1;
+  const exact = [], partial = new Map();
+  for (const d of seen.values()) {
+    const name = d.name.toLowerCase(), base = strip(d.name);
+    const priceHit = text.includes(`₹${d.price}`) || new RegExp(`\\b${d.price}\\b`).test(text);
+    const score = (priceHit ? 2 : 0) + (t.includes(d.restaurant_name.toLowerCase()) ? 1 : 0);
+    // "Veg Manchurian" also occurs inside "Veg Manchurian (Regular)": count only its stand-alone mentions
+    const longer = [...seen.values()].map((o) => o.name.toLowerCase()).filter((n) => n !== name && n.includes(name));
+    const own = count(t, name) - [...new Set(longer)].reduce((s, n) => s + count(t, n), 0);
+    if (own > 0) exact.push({ d, score, base });
+    else if (t.includes(base) && priceHit) {           // "Veg Hakka Noodles" in text, "(Large)" in data
+      const key = base + "|" + d.restaurant_id, cur = partial.get(key);
+      if (!cur || score > cur.score) partial.set(key, { d, score, base });
+    }
+  }
+  const covered = new Set(exact.map((x) => x.base + "|" + x.d.restaurant_id));
+  const all = exact.concat([...partial.entries()].filter(([k]) => !covered.has(k)).map(([, v]) => v));
+  return all.sort((a, b) => b.score - a.score).slice(0, 6)
+    .sort((a, b) => t.indexOf(a.base) - t.indexOf(b.base)).map((x) => x.d);
+}
+function showDishOptions(bot, dishes) {
+  const box = document.createElement("div");
+  box.className = "dish-options";
+  box.innerHTML = `<div class="eyebrow">Tap to choose</div>` + dishes.map((d, k) => `<div class="dish-opt" data-k="${k}">
+      <div><span class="tag ${d.veg_type}">${d.veg_type}</span><b>${esc(d.name)}</b>
+        <div class="muted small">${esc(d.restaurant_name)} · ₹${d.price} · spice ${d.spice_level}/5 · ETA ${d.eta_minutes} min</div></div>
+      <div class="opt-actions"><button class="btn btn-ghost btn-sm add">Add to cart</button>
+        <button class="btn btn-primary btn-sm order">Order now</button></div></div>`).join("") +
+    `<div class="small muted opt-status"></div>`;
+  bot.appendChild(box);
+  $$(".dish-opt", box).forEach((row) => {
+    const d = dishes[Number(row.dataset.k)];
+    $(".add", row).onclick = (e) => addDish(d, e.currentTarget, box, false);
+    $(".order", row).onclick = (e) => addDish(d, e.currentTarget, box, true);
+  });
+  scroll();
+}
+async function addDish(d, btn, box, thenPreview) {
+  const status = $(".opt-status", box);
+  const replace = btn.dataset.replace === "1";
+  btn.disabled = true;
+  try {
+    const r = await api("/api/cart/items", { method: "POST", body: { dish_id: d.id, quantity: 1, replace_cart: replace } });
+    renderCart(r.cart); refreshCart();
+    btn.dataset.replace = ""; btn.textContent = thenPreview ? "Order now" : "Added ✓";
+    status.textContent = `${d.name} is in your cart (₹${r.cart.total} total).`;
+    if (thenPreview) await directPreview(box);
+  } catch (e) {
+    if (e.code === "DIFFERENT_RESTAURANT") {
+      btn.dataset.replace = "1"; btn.textContent = "Replace cart?";
+      status.textContent = "Your cart has dishes from another restaurant. Tap again to replace them with this one.";
+    } else status.textContent = e.message;
+  } finally { btn.disabled = false; }
+}
+// Preview created by a tap: shown as the same card; placing still needs a click on Yes
+// (and a second, explicit click above ₹2,000 or the budget). The server checks the confirmation id.
+async function directPreview(box) {
+  $$(".preview-card.direct", box).forEach((c) => c.remove());
+  const c = document.createElement("div");
+  c.className = "preview-card direct";
+  box.appendChild(c);
+  let p;
+  try { p = await api("/api/orders/preview", { method: "POST" }); }
+  catch (e) { c.innerHTML = `<div class="warn">${esc(e.message)}</div>`; return; }
+  c.innerHTML = previewHTML(p, "you'll be asked to confirm twice.");
+  const yes = $(".yes", c), no = $(".no", c), st = $(".pv-status", c);
+  let acked = false;
+  yes.onclick = async () => {
+    if (p.requires_extra_confirmation && !acked) {
+      acked = true; yes.textContent = `Yes, I confirm ₹${p.cart.total}`;
+      st.textContent = "This order is above ₹2,000 or your budget. Please confirm once more."; return;
+    }
+    yes.disabled = no.disabled = true;
+    try {
+      const o = await api("/api/orders", { method: "POST", body: { confirmation_id: p.confirmation_id, acknowledge_high_value: acked } });
+      $(".actions", c).remove();
+      st.innerHTML = `✅ Order <span class="mono">${esc(o.order_id)}</span> placed · ETA ${o.eta_minutes} min. Live tracking is on the right.`;
+      track(o.order_id); loadOrdersQuiet(); refreshCart();
+    } catch (e) {
+      yes.disabled = no.disabled = false;
+      if (["CART_CHANGED", "CONFIRMATION_EXPIRED", "CONFIRMATION_USED"].includes(e.code)) {
+        st.textContent = "The cart changed or the preview expired. Showing a fresh preview…";
+        setTimeout(() => directPreview(box), 900);
+      } else st.textContent = e.message;
+    }
+  };
+  no.onclick = () => { $(".actions", c).remove(); st.textContent = "Not placed. Your cart is kept; change it on the right or keep chatting."; };
+  scroll();
 }
 
 $("#chat-form").onsubmit = (e) => { e.preventDefault(); const i = $("#chat-input"); const t = i.value; i.value = ""; send(t); };

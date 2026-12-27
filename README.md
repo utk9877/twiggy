@@ -146,6 +146,7 @@ Interactive docs at `/docs`.
 | M4 | Genie: NL ordering, multi-turn edits, one clarifying question, preview then wait for yes | ✅ |
 | M5 | Guardrails in code: allergens, diet, ask again above ₹2,000, ignore injected text | ✅ commerce layer + Genie policy layer (see below) |
 | M6 | Eval script: ≥25 intents end to end; success, violations, tool calls, latency, cost | ✅ 25 intents: 25/25 success, 0 constraint violations (details below) |
+| UX | Tap to choose: dishes Genie mentions become cards with **Add to cart** and **Order now** | ✅ cards are built from the real search results (never parsed from the model's text), so every button points at a real, safe dish; **Order now** adds it and shows the preview card, and placing still takes a click on **Yes** (two above ₹2,000 or the budget) |
 | G1 | Streaming replies with a readable tool-call trace | ✅ SSE; each call is an expandable chip (ok / refused / blocked by policy) |
 | G2 | Preference memory from past orders | ✅ "usual orders" fed to Genie each turn ("your usual from …?") |
 | G3 | Live order tracking pushed into the chat | ✅ SSE `/api/orders/{id}/events`, timeline panel and chat notes |

@@ -22,6 +22,10 @@ class FakeLLM:
         async def gen():
             if step[0] == "text":
                 yield NS(choices=[NS(delta=NS(content=step[1], tool_calls=None))], usage=None)
+            elif step[0] == "say+tool":  # text, then a tool call in the same step
+                yield NS(choices=[NS(delta=NS(content=step[1], tool_calls=None))], usage=None)
+                tc = NS(index=0, id=f"call_{len(self.calls)}", function=NS(name=step[2], arguments=json.dumps(step[3])))
+                yield NS(choices=[NS(delta=NS(content=None, tool_calls=[tc]))], usage=None)
             else:
                 tc = NS(index=0, id=f"call_{len(self.calls)}",
                         function=NS(name=step[1], arguments=json.dumps(step[2])))
@@ -158,3 +162,22 @@ def test_compact_schema_keeps_optionals_nullable():
     s = compact_schema({"type": "object", "properties": {"max_price": {"anyOf": [{"type": "integer"}, {"type": "null"}],
                                                                        "default": None, "title": "Max Price"}}})
     assert s["properties"]["max_price"] == {"type": ["integer", "null"]}
+
+
+def test_add_to_cart_is_not_a_yes_and_false_claim_is_retracted(make_user):
+    """Screenshot bug: after a preview the user typed 'add to cart'; the model wrote 'Placing the order now.'
+    and called place_order. The policy blocks it, and the false claim is taken back."""
+    uid = make_user("veg")
+    llm = FakeLLM([("tool", "add_to_cart", {"dish_id": "D0001"}), ("tool", "preview_order", {}),
+                   ("text", "Shall I place this order?"),
+                   ("say+tool", "Placing the order now.", "place_order", {"confirmation_id": "x"}),
+                   ("text", "It's already in your cart. Shall I place the order?")])
+    g = Genie(client=llm, fallbacks=[])
+    run(g, uid, "masala dosa please")
+    ev = run(g, uid, "add to cart")
+    assert results(ev, "place_order")[0]["blocked_by"] == "genie_policy"
+    assert not any(e["type"] == "order" for e in ev)
+    kinds = [e["type"] for e in ev]
+    assert "retract" in kinds
+    after = "".join(e["delta"] for e in ev[kinds.index("retract"):] if e["type"] == "text")
+    assert "Placing" not in after and "already in your cart" in after
