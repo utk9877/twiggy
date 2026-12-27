@@ -12,7 +12,7 @@ Three pieces in one FastAPI service:
    (several restaurants, one checkout), live order tracking with a cancel-before time, tap-to-order dish
    cards, rolling suggestions, a Tab next-prompt and voice in any browser. It uses the same MCP tools.
 
-**Live:** `https://twiggy-genie-prz7.onrender.com` · MCP endpoint: `https://twiggy-genie-prz7.onrender.com/mcp` · API docs: `https://twiggy-genie-prz7.onrender.com/docs`
+**Live:** `https://twiggy-genie-2mss.onrender.com` · MCP endpoint: `https://twiggy-genie-2mss.onrender.com/mcp` · API docs: `https://twiggy-genie-2mss.onrender.com/docs`
 
 > The free Render instance sleeps after 15 idle minutes; a scheduled GitHub Action (`.github/workflows/keep-awake.yml`)
 > pings `/health` every 10 minutes so it stays awake. If it ever does sleep, the first request takes ~30-50 s.
@@ -71,7 +71,7 @@ You can also sign up with your own profile (address, diet, allergens, default bu
 ## Getting a test token (for MCP)
 
 ```bash
-curl -s -X POST https://twiggy-genie-prz7.onrender.com/api/eval/token \
+curl -s -X POST https://twiggy-genie-2mss.onrender.com/api/eval/token \
   -H 'content-type: application/json' \
   -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
 # -> {"token":"twg_...","user_id":42}
@@ -84,7 +84,7 @@ token on the **Connect MCP** page of the web app.
 ### Connect a real MCP client
 
 **MCP Inspector:** `npx @modelcontextprotocol/inspector`, then Transport *Streamable HTTP*, URL
-`https://twiggy-genie-prz7.onrender.com/mcp`, and Authentication header `Authorization: Bearer <token>`.
+`https://twiggy-genie-2mss.onrender.com/mcp`, and Authentication header `Authorization: Bearer <token>`.
 
 **Claude Desktop / Cursor** (`claude_desktop_config.json` / `.cursor/mcp.json`):
 
@@ -93,13 +93,13 @@ token on the **Connect MCP** page of the web app.
   "mcpServers": {
     "twiggy": {
       "command": "npx",
-      "args": ["-y", "mcp-remote", "https://twiggy-genie-prz7.onrender.com/mcp", "--header", "Authorization:Bearer <token>"]
+      "args": ["-y", "mcp-remote", "https://twiggy-genie-2mss.onrender.com/mcp", "--header", "Authorization:Bearer <token>"]
     }
   }
 }
 ```
 
-Cursor also accepts a direct remote entry: `{"url": "https://twiggy-genie-prz7.onrender.com/mcp", "headers": {"Authorization": "Bearer <token>"}}`.
+Cursor also accepts a direct remote entry: `{"url": "https://twiggy-genie-2mss.onrender.com/mcp", "headers": {"Authorization": "Bearer <token>"}}`.
 
 Without a valid token, `/mcp` answers `401` with `WWW-Authenticate: Bearer`.
 
@@ -221,9 +221,9 @@ What changed:
   per city into memory (search rebuilt ~500 ORM objects per call, slow on a 0.1-CPU instance); assets under
   `?v=<hash>` are `immutable` for a year; HTML pages are built once per process; fonts load without blocking.
 
-Cold starts are avoided by the keep-awake workflow (see the note at the top). The biggest remaining cost is distance: the free Render service runs in Oregon, so every request from India
-pays ~0.3 s. A Singapore service would cut that to ~0.1 s (Render can't move an existing service; it needs a
-new one in that region).
+Cold starts are avoided by the keep-awake workflow (see the note at the top). The service and database now run in Render's Singapore region (`render.yaml`), the closest to India: a request
+takes ~0.13-0.15 s instead of ~0.33 s from Oregon, and the instant chat turns ~0.2 s instead of ~0.4 s. Model
+turns are about the same (Groq's servers are farther from Singapore, which offsets the shorter hop to the user).
 
 The eval table below was measured before the fast paths; its "yes" turns now take milliseconds.
 
