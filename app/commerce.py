@@ -272,8 +272,8 @@ def _empty_search_note(s: Session, user: User, city: str, rs: list[Restaurant], 
     cuisines = sorted({r.cuisine for r in rs if r.is_open})
     if cuisines and not restaurant_id:
         parts.append(f"Cuisines open in {city}: {', '.join(cuisines)}.")
-    parts.append("Tell the user plainly. Do NOT name or suggest any dish that no search returned; offer to search "
-                 "one of the available cuisines instead.")
+    parts.append("Tell the user plainly. Do NOT name or suggest any dish or food category that no search returned "
+                 "(no 'ice-cream or bakery items'); offer ONLY the cuisines listed above.")
     return " ".join(parts)
 
 
