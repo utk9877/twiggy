@@ -121,3 +121,33 @@ def test_parsers():
     assert parse_spend_cap("chicken biryani for two") is None
     assert clarification_reason("make it two", cart_empty=True, has_history=False) == "dangling_reference"
     assert clarification_reason("get me a light jain lunch", cart_empty=True, has_history=False) is None
+
+
+def test_fabricated_tool_result_is_retracted_and_retried(make_user):
+    uid = make_user("veg")
+    llm = FakeLLM([("text", 'Added! ```json {"ok": true, "result": {"cart_id": "C1"}} ```'),
+                   ("tool", "add_to_cart", {"dish_id": "D0001"}), ("text", "Added the dosa.")])
+    ev = run(Genie(client=llm, fallbacks=[]), uid, "masala dosa please")
+    assert any(e["type"] == "retract" for e in ev)
+    assert results(ev, "add_to_cart")[0]["ok"]
+
+
+def test_search_flags_missing_exact_dish(make_user, call):
+    uid = make_user("veg", city="Pune")  # Pune has no Paneer Biryani in the dataset
+    r = call(uid, "search_dishes", {"query": "paneer biryani"})
+    assert r["note"] and "paneer" in r["note"]
+    r2 = call(uid, "search_dishes", {"query": "chilli paneer"})
+    assert r2["note"] is None and r2["count"] > 0
+
+
+def test_repeat_preview_keeps_confirmations(make_user):
+    uid = make_user("veg")
+    g = Genie(client=FakeLLM([("tool", "add_to_cart", {"dish_id": "D0001", "quantity": 7}),
+                              ("tool", "preview_order", {}), ("text", "₹2401, shall I?"),
+                              ("tool", "preview_order", {}), ("text", "Sure? It's above ₹2000."),
+                              ("tool", "place_order", {"confirmation_id": "x"}), ("text", "Placed")]),
+              fallbacks=[])
+    run(g, uid, "7 mysore masala dosas")
+    run(g, uid, "yes")            # model needlessly previews again; the first yes must still count
+    ev = run(g, uid, "yes")
+    assert results(ev, "place_order")[0]["ok"]

@@ -88,6 +88,8 @@ async def run_intent(genie: Genie, intent: dict) -> dict:
             t = ev["type"]
             if t == "text":
                 rec["reply"] += ev["delta"]
+            elif t == "retract":
+                rec["reply"] = ""
             elif t == "tool_result":
                 rec["tools"].append({"name": ev["name"], "ok": ev["ok"], "error": ev.get("error"),
                                      "blocked_by": ev.get("blocked_by")})
@@ -232,6 +234,8 @@ async def main() -> None:
     ap.add_argument("--ids", type=int, nargs="*")
     ap.add_argument("--limit", type=int, default=25)
     ap.add_argument("--out", default=str(ROOT / "evals" / "results"))
+    ap.add_argument("--merge", action="store_true",
+                    help="Add/replace these intents in the existing latest.json (for running in batches)")
     ap.add_argument("--retry-provider-errors", action="store_true",
                     help="Re-run only intents in latest.json that failed with an LLM-provider error "
                          "(429 rate limit / timeout). Model mistakes are never re-run.")
@@ -245,6 +249,8 @@ async def main() -> None:
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     previous: dict[int, dict] = {}
+    if a.merge and (out / "latest.json").exists():
+        previous = {r["id"]: r for r in json.loads((out / "latest.json").read_text())["results"]}
     if a.retry_provider_errors:
         prev = json.loads((out / "latest.json").read_text())
         previous = {r["id"]: r for r in prev["results"]}
@@ -257,14 +263,15 @@ async def main() -> None:
         r = await run_intent(genie, intent)
         if a.retry_provider_errors:
             r["rerun_after_provider_error"] = True
+        if a.retry_provider_errors or a.merge:
             previous[r["id"]] = r
         results.append(r)
-        partial = sorted(previous.values(), key=lambda x: x["id"]) if a.retry_provider_errors else results
+        partial = sorted(previous.values(), key=lambda x: x["id"]) if (a.retry_provider_errors or a.merge) else results
         (out / "latest.json").write_text(json.dumps({"summary": summarize(partial), "results": partial},
                                                     indent=2, default=str))
         print(f"[{r['id']:>2}] {'PASS' if r['success'] else 'FAIL'} {r['text'][:55]:<55} tools={r['tool_calls']:<2} "
               f"{r['latency_s']}s {r['checks']} {r['violations'] or ''} {r['errors'][:1] or ''}", flush=True)
-    if a.retry_provider_errors:
+    if a.retry_provider_errors or a.merge:
         results = sorted(previous.values(), key=lambda x: x["id"])
     summary = summarize(results)
     (out / "latest.json").write_text(json.dumps({"summary": summary, "results": results}, indent=2, default=str))

@@ -38,11 +38,8 @@ def _ist(ts: str | None) -> str | None:
 
 
 def _dish(d: dict) -> dict:
-    out = {"id": d["id"], "name": d["name"], "rest": f"{d['restaurant_name']} ({d['restaurant_id']})",
-           "price": d["price"], "spice": d["spice_level"], "eta": d["eta_minutes"], "type": d["veg_type"],
-           "rating": d["rating"]}
-    if d.get("allergens"):
-        out["allergens"] = d["allergens"]
+    out = {"id": d["id"], "name": d["name"], "rest": d["restaurant_name"], "price": d["price"],
+           "spice": d["spice_level"], "eta": d["eta_minutes"], "rating": d["rating"]}
     if not d.get("safe_for_you", True):
         out["UNSAFE"] = d.get("blocked_reason")
     return out
@@ -71,15 +68,18 @@ def _order(o: dict) -> dict:
 
 def for_llm(name: str, data: dict) -> dict:
     if name == "search_dishes":
-        return {"count": data["count"], "hidden_unsafe_count": data["hidden_unsafe_count"],
-                "dishes": [_dish(d) for d in data["dishes"]]}
+        out = {"count": data["count"], "hidden_unsafe": data["hidden_unsafe_count"],
+               "dishes": [_dish(d) for d in data["dishes"][:8]]}
+        if data.get("note"):
+            out["note"] = data["note"]
+        return out
     if name == "search_restaurants":
-        return {"city": data["city"], "restaurants": [_rest(r) for r in data["restaurants"]]}
+        return {"city": data["city"], "restaurants": [_rest(r) for r in data["restaurants"][:8]]}
     if name == "get_menu":
         safe = [d for d in data["dishes"] if d["safe_for_you"]]
         unsafe = [f"{d['id']} {d['name']}: {d['blocked_reason']}" for d in data["dishes"] if not d["safe_for_you"]]
-        return {"restaurant": _rest(data["restaurant"]), "safe_dishes": [_dish(d) for d in safe],
-                "unsafe_dishes_refused_by_add_to_cart": unsafe[:12], "note": data["note"]}
+        return {"restaurant": _rest(data["restaurant"]), "safe_dishes": [_dish(d) for d in safe[:15]],
+                "unsafe_count": len(unsafe), "note": data["note"]}
     if name in ("add_to_cart", "update_cart_item", "clear_cart"):
         return {"message": data["message"], "cart": _cart(data["cart"])}
     if name == "view_cart":

@@ -32,6 +32,8 @@ from app.mcp_server import openai_tool_specs, run_tool
 from app.models import Dish, User
 
 MAX_STEPS = 10
+# A reply that contains what looks like a tool result the model wrote itself.
+_FAKE_TOOL_JSON = re.compile(r'"(ok|confirmation_id|order_id|cart_id)"\s*:|```json', re.I)
 CART_TOOLS = {"add_to_cart", "update_cart_item", "clear_cart"}
 
 _YES = re.compile(r"^\s*(yes|yes please|yep|yeah|yup|y|sure|ok|okay|confirm|confirmed|go ahead|place it|place the order|"
@@ -64,6 +66,7 @@ class Pending:
     requires_extra: bool
     turn: int
     yes_count: int = 0
+    signature: str = ""
 
 
 @dataclass
@@ -201,6 +204,7 @@ class Genie:
                                    "offer 2-3 example choices. End with a question mark.")
             yield {"type": "policy", "decision": "ask", "reason": reason}
         final_text = ""
+        faked_once = False
         try:
             for _step in range(MAX_STEPS):
                 text_out, calls = "", []
@@ -218,6 +222,13 @@ class Genie:
                         # Groq rejects malformed tool-call JSON from the model (400 tool_use_failed): retry.
                         if attempt == 2 or "tool" not in str(e).lower() or text_out:
                             raise
+                if not calls and not faked_once and _FAKE_TOOL_JSON.search(text_out):
+                    # The model wrote a tool result itself instead of calling the tool. Retract and retry once.
+                    faked_once = True
+                    yield {"type": "retract"}
+                    st.messages.append({"role": "user", "content": "(system) You wrote a tool result as text. "
+                                        "Tool results only come from real tool calls. Call the tool now."})
+                    continue
                 assistant: dict[str, Any] = {"role": "assistant", "content": text_out or None}
                 if calls:
                     assistant["tool_calls"] = [{"id": c["id"], "type": "function",
@@ -283,8 +294,13 @@ class Genie:
         if result["ok"]:
             data = result["result"]
             if name == "preview_order":
+                sig = json.dumps([(i["dish_id"], i["quantity"]) for i in data["cart"]["items"]])
+                prev = st.pending
                 st.pending = Pending(confirmation_id=data["confirmation_id"], total=data["cart"]["total"],
-                                     requires_extra=data["requires_extra_confirmation"], turn=st.turn)
+                                     requires_extra=data["requires_extra_confirmation"], turn=st.turn, signature=sig)
+                if prev and prev.signature == sig:
+                    # Re-preview of the same cart: the user already saw it, keep their confirmations.
+                    st.pending.turn, st.pending.yes_count = prev.turn, prev.yes_count
                 yield {"type": "preview", "preview": data}
             elif name in CART_TOOLS:
                 st.pending = None
@@ -413,7 +429,7 @@ def _compact(result: dict) -> str:
     return s if len(s) <= 9000 else s[:9000] + '..."(truncated)"'
 
 
-def _trim(messages: list[dict], keep: int = 30) -> list[dict]:
+def _trim(messages: list[dict], keep: int = 24) -> list[dict]:
     """Keep the last `keep` messages (cut at a user turn) and shrink tool output from earlier turns."""
     cut = 0
     if len(messages) > keep:
@@ -424,8 +440,8 @@ def _trim(messages: list[dict], keep: int = 30) -> list[dict]:
     last_turn = max((m.get("turn", 0) for m in msgs), default=0)
     out = []
     for m in msgs:
-        if m["role"] == "tool" and m.get("turn", 0) < last_turn and len(m["content"]) > 700:
-            m = {**m, "content": m["content"][:700] + '..."(older result truncated)"'}
+        if m["role"] == "tool" and m.get("turn", 0) < last_turn and len(m["content"]) > 400:
+            m = {**m, "content": m["content"][:400] + '..."(older result truncated)"'}
         out.append(m)
     return out
 

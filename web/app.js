@@ -264,7 +264,8 @@ async function send(text) {
         const ev = Object.fromEntries(raw.split("\n").map((l) => [l.slice(0, l.indexOf(":")), l.slice(l.indexOf(":") + 1).trim()]));
         if (!ev.data) continue;
         const d = JSON.parse(ev.data);
-        if (d.type === "text") { full += d.delta; bubble.innerHTML = md(full) + '<span class="typing"></span>'; }
+        if (d.type === "retract") { full = ""; bubble.innerHTML = '<span class="typing"></span>'; }
+        else if (d.type === "text") { full += d.delta; bubble.innerHTML = md(full) + '<span class="typing"></span>'; }
         else if (d.type === "tool_call") {
           const det = document.createElement("details");
           det.className = "tool pending";

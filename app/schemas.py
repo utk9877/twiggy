@@ -75,6 +75,7 @@ class SearchDishesResult(BaseModel):
     dishes: list[DishOut]
     applied_filters: dict
     hidden_unsafe_count: int = Field(description="Matches hidden because they break the user's diet or allergens")
+    note: str | None = Field(None, description="Set when no dish matched every search word (partial matches shown)")
 
 
 class CartLine(BaseModel):

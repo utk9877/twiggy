@@ -78,7 +78,9 @@ def _dish_out(user: User, d: Dish, r: Restaurant) -> DishOut:
 
 
 _STOP = {"food", "something", "some", "want", "order", "please", "get", "the", "and", "for", "with", "dish",
-         "dishes", "meal", "me", "a", "an", "i", "under", "below", "spicy", "light", "nice", "good"}
+         "dishes", "meal", "me", "a", "an", "i", "under", "below", "spicy", "light", "nice", "good", "office", "team",
+         "people", "everyone", "party", "two", "three", "four", "five", "ten", "from", "that", "this", "some", "any",
+         "deliver", "delivery", "quick", "fast", "cheap", "best", "recommend", "minutes", "arrives", "want"}
 
 
 def _query_terms(query: str | None) -> list[str]:
@@ -192,6 +194,10 @@ def search_dishes(s: Session, user: User, *, query: str | None = None, city: str
             found.append((_score(terms, d.name, r.cuisine), out))
     # "paneer biryani": prefer dishes matching every term over ones matching only "biryani".
     best = max((sc for sc, _ in found), default=0)
+    note = None
+    if terms and len(terms) > 1 and best < len(terms):
+        note = (f"No open restaurant in {city_n} has a dish matching all of: {', '.join(terms)}. These are partial "
+                f"matches; tell the user the exact dish isn't available here before suggesting one.")
     tier = [o for sc, o in found if sc == best]
     hidden = sum(1 for o in tier if not o.safe_for_you)
     if not include_unsafe:
@@ -205,7 +211,7 @@ def search_dishes(s: Session, user: User, *, query: str | None = None, city: str
                                      min_rating=min_rating, max_eta_minutes=max_eta_minutes, min_spice=min_spice,
                                      max_spice=max_spice, sort_by=sort_by).items() if v is not None}
     return SearchDishesResult(city=city_n, count=len(found[:limit]), dishes=found[:limit], applied_filters=filters,
-                              hidden_unsafe_count=hidden)
+                              hidden_unsafe_count=hidden, note=note)
 
 
 # ---------------------------------------------------------------- cart
