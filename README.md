@@ -34,7 +34,7 @@ The first start creates the tables, loads the dataset and the demo users. Locall
 file (`twiggy.db`). Set `DATABASE_URL` to use Postgres (that's what the deployed app uses).
 
 ```bash
-pytest -q                                  # 49 tests: rules, guardrails, isolation, MCP over HTTP, agent policy
+pytest -q                                  # 53 tests: rules, guardrails, isolation, MCP over HTTP, agent policy, group orders
 python scripts/mcp_smoke.py http://localhost:8000   # end-to-end with the official MCP client
 python -m evals.run_evals                  # M6 evals (intents 1-25; --all for 40)
 ```
@@ -49,6 +49,7 @@ python -m evals.run_evals                  # M6 evals (intents 1-25; --all for 4
 | `DATABASE_URL` | Postgres URL in production; SQLite when unset |
 | `SIM_STAGE_SECONDS` | seconds per order status in the simulator (default 20) |
 | `CONFIRMATION_TTL_SECONDS` | confirmation id lifetime (default 600) |
+| `PUBLIC_BASE_URL` | base of group-order share links (optional; on Render `RENDER_EXTERNAL_URL` is used) |
 
 No secrets are in the repo or its history. `.env` is git-ignored, and the deployed key lives in
 Render's environment settings.
@@ -116,6 +117,7 @@ The required names are kept exactly. Every tool has an input schema and an outpu
 | `track_order` | status and timeline: PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED |
 | `cancel_order` | allowed before OUT_FOR_DELIVERY |
 | extra: `search_dishes`, `update_cart_item`, `clear_cart`, `get_profile` | dish-level search with filters (hides unsafe dishes), multi-turn edits, profile |
+| extra: `start_group_order` | returns a share link friends open to add dishes to this user's cart (see Group orders below) |
 
 Refusal codes: `DIET_VIOLATION`, `ALLERGEN_VIOLATION`, `RESTAURANT_CLOSED`, `INVALID_CONFIRMATION`,
 `CONFIRMATION_EXPIRED`, `CONFIRMATION_USED`, `CART_CHANGED`, `SECOND_CONFIRMATION_REQUIRED`,
@@ -129,6 +131,9 @@ Refusal codes: `DIET_VIOLATION`, `ALLERGEN_VIOLATION`, `RESTAURANT_CLOSED`, `INV
 `PATCH /api/cart/items/{dish_id}` · `DELETE /api/cart` · `POST /api/orders/preview` ·
 `POST /api/orders` · `GET /api/orders` · `GET /api/orders/{id}` · `POST /api/orders/{id}/cancel` ·
 `GET /api/orders/{id}/events` (SSE) · `POST /api/chat` (SSE) · `POST /api/chat/reset` · `GET /health`.
+Group orders: `POST /api/groups` · `GET /api/groups/mine` · `POST /api/groups/mine/close` (host) ·
+`GET /api/groups/{code}` · `GET /api/groups/{code}/menu` · `POST /api/groups/{code}/items` (anyone with the
+link) · friend page at `/g/{code}`.
 Interactive docs at `/docs`.
 
 ## Feature status
@@ -147,7 +152,24 @@ Interactive docs at `/docs`.
 | Bonus | Voice ordering (speech in and out) | ✅ Web Speech API (Chrome or Edge), 🎤 and 🔈 buttons |
 | Bonus | Hinglish | ✅ replies in Hinglish; Hinglish yes/no ("haan", "theek hai", "kar do") count for confirmation; "₹300 tak" caps |
 | Bonus | Time-of-day suggestions | ✅ IST meal period in the prompt and suggestion chips |
-| Bonus | Group orders via a shared link | ❌ not built |
+| Bonus | Group orders: friends add items from a shared link | ✅ no account needed for friends; every dish checked against the host's diet and allergies (and the friend's own, optionally); only the host previews and places; started from the cart panel, by asking Genie, or with the `start_group_order` MCP tool |
+
+## Group orders
+
+1. The host starts one from the cart panel (**👥 Start a group order**), by telling Genie "start a group
+   order", or with the `start_group_order` MCP tool. It's tied to the cart's restaurant.
+2. Friends open `/g/<code>`, enter a name (and, optionally, their own allergies) and add dishes. They need
+   no account.
+3. The host's cart panel updates live and shows who added what. The host previews and places the order as
+   usual; the friend page then shows the order status.
+
+The design reuses the existing rules instead of adding new ones. A friend's dish goes into the host's cart
+through the same `add_to_cart`, so the host's diet and allergens, closed restaurants and quantity limits
+all apply. Because the confirmation id is bound to the exact cart, a friend adding a dish after the host's
+preview makes that preview unusable (`CART_CHANGED`): nobody can slip an item into a confirmed order.
+Link codes are random (72 bits) and expire after 3 hours. The public view shows the host's first name and
+dietary rules, never their address or email. Friends' names are only shown in the web UI and never
+reach the LLM, since they're untrusted text.
 
 ## Guardrails: what's enforced where
 
@@ -285,7 +307,8 @@ app/
   auth.py geo.py seed.py config.py db.py
   agent/genie.py   agent loop + policy layer   agent/ambiguity.py  ask-vs-act
   agent/prompts.py system prompt               agent/compact.py    token-budget views
-web/               Genie UI (no build step)
+  groups.py        group orders (shared link → host's cart)
+web/               Genie UI and the group-order friend page (no build step)
 evals/run_evals.py M6 harness → evals/results/latest.{md,json}
 tests/             pytest suite (SQLite by default; TEST_DATABASE_URL for Postgres)
 scripts/mcp_smoke.py  official-MCP-client end-to-end check

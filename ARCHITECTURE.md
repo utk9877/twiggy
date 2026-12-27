@@ -13,7 +13,7 @@ flowchart LR
   subgraph "One FastAPI service (Render, Docker)"
     DISP{ASGI dispatcher}
     AUTHMW[BearerAuthASGI<br/>401 without a valid user token]
-    MCP[MCP server /mcp<br/>MCPServer, Streamable HTTP, stateless<br/>12 typed tools]
+    MCP[MCP server /mcp<br/>MCPServer, Streamable HTTP, stateless<br/>13 typed tools]
     REST[REST API /api/*<br/>auth, profile, catalogue, cart, orders,<br/>/api/eval/token, SSE tracking]
     GENIE[Genie agent /api/chat<br/>LLM loop + code policy layer]
     EXEC[run_tool executor<br/>one transaction per tool call]
@@ -69,6 +69,7 @@ users ──< api_tokens        (sha256(token) only, label web|mcp|eval, expires
   └──< orders ──< order_items (name + unit_price snapshot)
           └──< order_events   (status timeline)
        orders.confirmation_id UNIQUE → a confirmation can produce at most one order
+  └──< group_orders ──< group_contributions   (shared link → friends add to the host's cart_items)
 ```
 
 | Table | Key columns |
@@ -80,6 +81,8 @@ users ──< api_tokens        (sha256(token) only, label web|mcp|eval, expires
 | `confirmations` | `cnf_<random>`, `user_id`, SHA-256 fingerprint of (user, address, sorted dish×qty), `expires_at` (10 min), `used_at` |
 | `orders` | `ORD-XXXXXXXX`, `user_id`, `status`, totals, `eta_minutes`, `address` snapshot |
 | `order_events` | `(order_id, status, at)` |
+| `group_orders` | random link code, `host_id`, `restaurant_id`, `status` (open/ordered/closed), `order_id`, `expires_at` (3 h) |
+| `group_contributions` | `(group_id, name, dish_id, quantity)`: who added what, for display only |
 
 Every query in `commerce.py` filters by `user_id`. Another user's order id returns `ORDER_NOT_FOUND`,
 and another user's confirmation id returns `INVALID_CONFIRMATION` (the same error as a made-up id,
@@ -97,6 +100,7 @@ so ids can't be probed). Tests cover both (`test_orders_are_isolated`, `test_con
 | Confirmation | `commerce.preview_order` / `place_order` | id minted server-side, single use, 10-minute TTL, bound to a cart fingerprint; a cart change voids it |
 | Above ₹2,000 or above the profile budget | `commerce.place_order` | the preview sets `requires_extra_confirmation`; `place_order` refuses without `acknowledge_high_value=true` |
 | Injected restaurant text | `guardrails.sanitize_untrusted_text` | instruction-like sentences are removed and `description_flagged=true` is set. No tool can change the address, skip confirmation or override `is_open`, so even text that slips through can't act |
+| Group orders | `groups.guest_add` | a friend's dish goes through the same `add_to_cart` on the host's cart, so all the rules above apply; the friend's own allergies are checked too; a dish added after the host's preview voids it via the cart fingerprint |
 | Order lifecycle | `commerce.advance_order` | PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED, one stage per `SIM_STAGE_SECONDS`; cancel allowed before OUT_FOR_DELIVERY |
 
 ## Genie: the agent
@@ -164,5 +168,9 @@ blocked every time.
 * **Regex-based injection filter.** It catches all 8 injected descriptions in the dataset. The real
   defence is structural (no tool can do what the injections ask), so a miss can mislead the text
   but can't change an order.
+* **Group orders write to the host's cart.** No separate group cart means no second set of rules to
+  keep in sync, and the confirmation flow covers group orders unchanged. The cost: one host pays and
+  receives, friends can't remove items themselves (the host edits the cart), and the host's diet applies
+  to everyone, which is the safe default for one delivery to one household.
 * **Groq free tier.** 8k tokens/min and about 100 requests/day per model shaped the design: compact
   schemas, trimmed results, model fallback, and rate-limit waits reported separately in the evals.

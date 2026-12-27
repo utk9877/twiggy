@@ -138,3 +138,31 @@ class OrderEvent(Base):
     status: Mapped[str] = mapped_column(String(20))
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     order: Mapped[Order] = relationship(back_populates="events")
+
+
+class GroupOrder(Base):
+    """A shared link friends use to add dishes to the host's cart. The host alone previews and places the order."""
+    __tablename__ = "group_orders"
+    id: Mapped[str] = mapped_column(String(24), primary_key=True)  # random, unguessable link code
+    host_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    restaurant_id: Mapped[str] = mapped_column(ForeignKey("restaurants.id"))
+    status: Mapped[str] = mapped_column(String(12), default="open")  # open | ordered | closed
+    order_id: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    contributions: Mapped[list["GroupContribution"]] = relationship(back_populates="group", cascade="all, delete-orphan",
+                                                                    order_by="GroupContribution.id")
+    host: Mapped[User] = relationship()
+    restaurant: Mapped[Restaurant] = relationship()
+
+
+class GroupContribution(Base):
+    """Who added what through the link (display only; the cart itself is the host's cart_items)."""
+    __tablename__ = "group_contributions"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    group_id: Mapped[str] = mapped_column(ForeignKey("group_orders.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(40))
+    dish_id: Mapped[str] = mapped_column(ForeignKey("dishes.id"))
+    quantity: Mapped[int] = mapped_column(Integer)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    group: Mapped[GroupOrder] = relationship(back_populates="contributions")

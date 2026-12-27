@@ -4,7 +4,7 @@ const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const ALLERGENS = ["dairy", "gluten", "soy", "peanut", "tree_nut", "egg", "shellfish"];
 const STEPS = ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"];
 const state = { token: localStorage.getItem("twg_token"), profile: null, conv: "c" + Date.now(), busy: false,
-                speak: false, tracking: null };
+                speak: false, tracking: null, group: null };
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 function md(text) {
@@ -159,18 +159,53 @@ $("#mint").onclick = async () => {
 };
 
 // ------------------------------------------------------------------ cart panel
-async function refreshCart() { try { renderCart(await api("/api/cart")); } catch {} }
+async function refreshCart() {
+  try {
+    const [cart, g] = await Promise.all([api("/api/cart"), api("/api/groups/mine").catch(() => ({ group: null }))]);
+    state.group = g.group; renderCart(cart);
+  } catch {}
+}
+function groupBox(cart) {
+  const g = state.group;
+  if (g) {
+    const friends = g.friends.length ? `Added so far by ${g.friends.map(esc).join(", ")}.` : "No friends have added anything yet.";
+    return `<div class="group-box"><div class="eyebrow" style="margin-bottom:6px">Group order · open</div>
+      <div class="small muted" style="margin-bottom:8px">Friends add dishes from this link (no account needed). Your diet and allergies apply to everything.</div>
+      <div class="row" style="gap:6px"><input id="group-link" readonly value="${esc(location.origin + "/g/" + g.code)}"><button class="btn btn-ghost btn-sm" id="group-copy">Copy</button></div>
+      <div class="small muted" style="margin-top:8px">${friends}</div>
+      <button class="link-btn small" id="group-stop" style="margin-top:6px">Stop the group order</button></div>`;
+  }
+  return cart && cart.items.length ? `<button class="btn btn-ghost btn-sm" id="group-start" style="margin-top:12px">👥 Start a group order</button>` : "";
+}
+function wireGroupBox() {
+  const start = $("#group-start"), copy = $("#group-copy"), stop = $("#group-stop");
+  if (start) start.onclick = async () => {
+    try { await api("/api/groups", { method: "POST", body: {} }); await refreshCart(); } catch (e) { alert(e.message); }
+  };
+  if (copy) copy.onclick = async () => {
+    const i = $("#group-link"); i.select();
+    try { await navigator.clipboard.writeText(i.value); copy.textContent = "Copied"; } catch { document.execCommand("copy"); }
+  };
+  if (stop) stop.onclick = async () => { await api("/api/groups/mine/close", { method: "POST" }); refreshCart(); };
+}
+// While a group order is open, friends change the cart from elsewhere: keep the panel fresh.
+setInterval(() => { if (state.group && state.token && !$("#chat").hidden && !document.hidden) refreshCart(); }, 5000);
 function renderCart(cart) {
   const el = $("#cart");
-  if (!cart || !cart.items.length) { el.innerHTML = '<p class="muted small" style="margin:0">Empty. Ask Genie for something tasty.</p>'; return; }
+  const by = Object.fromEntries(((state.group && state.group.items) || []).map((i) => [i.dish_id, i.added_by]));
+  if (!cart || !cart.items.length) {
+    el.innerHTML = '<p class="muted small" style="margin:0">Empty. Ask Genie for something tasty.</p>' + groupBox(cart);
+    wireGroupBox(); return;
+  }
   el.innerHTML = `<div class="cart-rest">${esc(cart.restaurant_name)}</div><div class="muted small">ETA ${cart.eta_minutes} min</div>` +
     cart.items.map((i) => `<div class="cart-line"><div><span class="tag ${i.veg_type}">${i.veg_type}</span>${esc(i.name)}
-      <div class="muted small">₹${i.unit_price} · spice ${i.spice_level}/5</div></div>
+      <div class="muted small">₹${i.unit_price} · spice ${i.spice_level}/5${state.group && by[i.dish_id] ? ` · ${esc(by[i.dish_id].join(", "))}` : ""}</div></div>
       <div class="qty"><button data-d="${i.dish_id}" data-q="${i.quantity - 1}">−</button>${i.quantity}
       <button data-d="${i.dish_id}" data-q="${i.quantity + 1}">+</button></div></div>`).join("") +
     `<div class="totals"><span>Total</span><span>₹${cart.total}</span></div>` +
     cart.warnings.map((w) => `<div class="warn">⚠ ${esc(w)}</div>`).join("") +
-    `<div class="small muted" style="margin-top:10px">Ask Genie to “place the order” to get a preview.</div>`;
+    `<div class="small muted" style="margin-top:10px">Ask Genie to “place the order” to get a preview.</div>` + groupBox(cart);
+  wireGroupBox();
   $$(".qty button", el).forEach((b) => b.onclick = async () => {
     try { const r = await api(`/api/cart/items/${b.dataset.d}`, { method: "PATCH", body: { quantity: Number(b.dataset.q) } }); renderCart(r.cart); }
     catch (e) { alert(e.message); }
@@ -289,6 +324,7 @@ async function send(text) {
         }
         else if (d.type === "error") { errorText = d.message; }
         else if (d.type === "done") {
+          refreshCart();
           $("#turn-stats").textContent = `${d.tool_calls} tool calls · ${(d.latency_ms / 1000).toFixed(1)}s · ${d.prompt_tokens + d.completion_tokens} tokens · $${d.cost_usd.toFixed(4)}`;
         }
         scroll();

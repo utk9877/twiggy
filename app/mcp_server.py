@@ -16,10 +16,11 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from app import commerce as C
+from app import groups as GRP
 from app.auth import bearer_from_header, user_for_token
 from app.db import session_scope
 from app.models import User
-from app.schemas import (Cart, CartUpdate, MenuResult, OrderOut, OrderPreview, Profile, SearchDishesResult,
+from app.schemas import (Cart, CartUpdate, GroupStarted, MenuResult, OrderOut, OrderPreview, Profile, SearchDishesResult,
                          SearchRestaurantsResult)
 
 INSTRUCTIONS = """Twiggy food delivery (6 Indian cities). Rules for assistants using these tools:
@@ -49,6 +50,7 @@ _IMPL: dict[str, Callable[..., Any]] = {
     "place_order": C.place_order,
     "track_order": C.track_order,
     "cancel_order": C.cancel_order,
+    "start_group_order": GRP.start_group_order,
 }
 
 
@@ -205,6 +207,15 @@ async def track_order(ctx: Context, order_id: str | None = None) -> OrderOut:
 @mcp.tool(description="Cancel an order that is not yet out for delivery.")
 async def cancel_order(ctx: Context, order_id: str) -> OrderOut:
     return await _call(ctx, "cancel_order", OrderOut, order_id=order_id)
+
+
+@mcp.tool(description="Start a group order: returns a share link friends open to add dishes to this user's cart "
+                      "(no account needed). Uses the cart's restaurant, or restaurant_id if the cart is empty. Friends' "
+                      "dishes are checked against this user's diet and allergens; only this user can preview and "
+                      "place the order.")
+async def start_group_order(ctx: Context, restaurant_id: Annotated[str | None, Field(
+        description="Restaurant id, e.g. R001; omit to use the cart's restaurant")] = None) -> GroupStarted:
+    return await _call(ctx, "start_group_order", GroupStarted, restaurant_id=restaurant_id)
 
 
 # --------------------------------------------------------------------------- shared schemas for the agent

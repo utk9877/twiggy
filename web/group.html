@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Group order · Twiggy</title>
+  <meta name="robots" content="noindex">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Manrope:wght@300;400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="/">
+    <span class="mark" aria-hidden="true"></span>
+    <span>twiggy</span><span class="slash">/</span><span class="genie">group</span>
+  </a>
+</header>
+<main class="page group-page">
+  <div class="page-head">
+    <div class="pills"><span class="pill">Group order</span><span class="pill" id="g-status">open</span></div>
+    <h1 class="display display-sm" id="g-title">Loading…</h1>
+    <p class="lede" id="g-lede"></p>
+  </div>
+  <p class="error" id="g-error" hidden></p>
+  <div class="group-grid" id="g-body" hidden>
+    <section class="card">
+      <div class="eyebrow">Menu</div>
+      <p class="muted small" id="g-rules"></p>
+      <div id="g-menu"></div>
+    </section>
+    <aside class="side-col">
+      <div class="card">
+        <div class="eyebrow">You</div>
+        <form class="form" id="g-me" onsubmit="return false">
+          <label>Your name<input id="g-name" maxlength="30" autocomplete="given-name" placeholder="So the host knows it's yours"></label>
+          <div>
+            <div class="small muted" style="margin-bottom:6px">Your own allergies (optional, we'll block those dishes for you)</div>
+            <div class="allergen-picks" id="g-allergens"></div>
+          </div>
+        </form>
+      </div>
+      <div class="card">
+        <div class="eyebrow">Group cart</div>
+        <div id="g-cart"></div>
+      </div>
+    </aside>
+  </div>
+</main>
+<script src="/static/group.js"></script>
+</body>
+</html>

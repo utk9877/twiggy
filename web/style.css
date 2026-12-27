@@ -185,3 +185,12 @@ input:focus, select:focus { outline: none; border-color: var(--blue); box-shadow
   .rule { display: none; }
   nav { gap: 0; } .who { display: none; }
 }
+
+/* group orders */
+.group-page { max-width: 1080px; }
+.group-grid { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 20px; align-items: start; }
+.group-grid .side-col { display: flex; flex-direction: column; gap: 16px; position: sticky; top: 76px; }
+.cart-line.blocked { opacity: .55; }
+.group-box { margin-top: 12px; padding: 12px; border: 1px dashed var(--line-2); border-radius: 6px; background: var(--tint); }
+.group-box input { width: 100%; font-family: var(--mono); font-size: 12px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 4px; background: #fff; }
+@media (max-width: 860px) { .group-grid { grid-template-columns: 1fr; } .group-grid .side-col { position: static; } }

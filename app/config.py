@@ -51,3 +51,9 @@ PICKUP_BUFFER_MIN = 5
 # Allows POST /api/eval/token (the graders' contract). On by default.
 ENABLE_EVAL_TOKEN = os.getenv("ENABLE_EVAL_TOKEN", "1") == "1"
 TOKEN_TTL_DAYS = int(_float("TOKEN_TTL_DAYS", 30))
+
+# Group orders: shared links friends use to add to the host's cart
+GROUP_TTL_HOURS = _float("GROUP_TTL_HOURS", 3)
+GROUP_MAX_GUEST_ITEMS = int(_float("GROUP_MAX_GUEST_ITEMS", 30))
+# Base URL used in share links. Render sets RENDER_EXTERNAL_URL automatically.
+PUBLIC_BASE_URL = (os.getenv("PUBLIC_BASE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "http://localhost:8000").rstrip("/")

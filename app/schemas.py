@@ -150,3 +150,12 @@ class OrderOut(BaseModel):
 
 class OrderList(BaseModel):
     orders: list[OrderOut]
+
+
+class GroupStarted(BaseModel):
+    code: str
+    share_url: str = Field(description="Send this link to friends; they add dishes without an account")
+    restaurant_id: str
+    restaurant_name: str
+    expires_at: datetime
+    message: str

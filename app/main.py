@@ -17,6 +17,7 @@ from starlette.middleware.cors import CORSMiddleware
 
 from app import commerce as C
 from app import guardrails as G
+from app import groups as GRP
 from app.auth import bearer_from_header, hash_password, issue_token, revoke_token, user_for_token, verify_password
 from app.config import ENABLE_EVAL_TOKEN, ROOT
 from app.db import session_scope
@@ -341,6 +342,58 @@ def health():
     return {"ok": True}
 
 
+# --------------------------------------------------------------------------- group orders (shared link)
+class GroupStartIn(BaseModel):
+    restaurant_id: str | None = None
+
+
+class GuestAddIn(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+    dish_id: str = Field(max_length=8)
+    quantity: int = Field(1, ge=1, le=10)
+    my_allergens: list[str] = Field(default_factory=list, max_length=10)
+    my_diet: str | None = Field(None, max_length=16)
+
+
+@api.post("/api/groups", tags=["groups"])
+def start_group(body: GroupStartIn | None = None, uid: int = Depends(current_user_id)):
+    """Host: start (or reuse) a group order and get the share link."""
+    return tool(uid, "start_group_order", restaurant_id=body.restaurant_id if body else None)
+
+
+@api.get("/api/groups/mine", tags=["groups"])
+def my_group(uid: int = Depends(current_user_id)):
+    """Host: the open group order with who added what, or null."""
+    with session_scope() as s:
+        return {"group": GRP.host_view(s, s.get(User, uid))}
+
+
+@api.post("/api/groups/mine/close", tags=["groups"])
+def close_my_group(uid: int = Depends(current_user_id)):
+    with session_scope() as s:
+        return GRP.close_group(s, s.get(User, uid))
+
+
+@api.get("/api/groups/{code}", tags=["groups"])
+def group_public(code: str):
+    """Anyone with the link: host's first name, restaurant, rules, items and who added them. No address."""
+    with session_scope() as s:
+        return GRP.group_view(s, code)
+
+
+@api.get("/api/groups/{code}/menu", tags=["groups"])
+def group_public_menu(code: str):
+    with session_scope() as s:
+        return GRP.group_menu(s, code)
+
+
+@api.post("/api/groups/{code}/items", tags=["groups"])
+def group_guest_add(code: str, body: GuestAddIn):
+    """A friend adds a dish (no account). Checked against the host's diet and allergens, and the friend's own."""
+    with session_scope() as s:
+        return GRP.guest_add(s, code, body.name, body.dish_id, body.quantity, body.my_allergens, body.my_diet)
+
+
 WEB = ROOT / "web"
 api.mount("/static", StaticFiles(directory=WEB), name="static")
 
@@ -348,6 +401,11 @@ api.mount("/static", StaticFiles(directory=WEB), name="static")
 @api.get("/", include_in_schema=False)
 def index():
     return FileResponse(WEB / "index.html")
+
+
+@api.get("/g/{code}", include_in_schema=False)
+def group_page(code: str):
+    return FileResponse(WEB / "group.html")
 
 
 # --------------------------------------------------------------------------- top-level dispatcher

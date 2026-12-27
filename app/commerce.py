@@ -415,6 +415,8 @@ def place_order(s: Session, user: User, confirmation_id: str, acknowledge_high_v
     order.events = [OrderEvent(status="PLACED", at=now)]
     conf.used_at = now
     s.add(order)
+    from app.groups import mark_ordered  # local import: groups builds on this module
+    mark_ordered(s, user, order)
     s.execute(delete(CartItem).where(CartItem.user_id == user.id))
     s.flush()
     return _order_out(order, message=f"Order {order.id} placed with {r.name}. ETA ~{order.eta_minutes} min.")

@@ -36,3 +36,12 @@ def make_user():
 def call():
     from app.mcp_server import run_tool
     return run_tool
+
+
+@pytest.fixture(scope="session")
+def client():
+    """One app instance for all HTTP tests (the MCP session manager can only start once per process)."""
+    from starlette.testclient import TestClient
+    from app.main import app
+    with TestClient(app) as c:
+        yield c

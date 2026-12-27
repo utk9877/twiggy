@@ -48,6 +48,7 @@ AGENT_TOOL_DESCRIPTIONS = {
     "place_order": "Place the order with the preview's confirmation_id, only after the user said yes.",
     "track_order": "Order status and timeline (latest order if no id).",
     "cancel_order": "Cancel an order not yet out for delivery.",
+    "start_group_order": "Get a share link so friends can add dishes to this cart (they need no account).",
 }
 # A reply that contains what looks like a tool result the model wrote itself.
 _FAKE_TOOL_JSON = re.compile(r'"(ok|confirmation_id|order_id|cart_id)"\s*:|```json', re.I)

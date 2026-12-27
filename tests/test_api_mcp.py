@@ -1,18 +1,7 @@
 """HTTP contract: eval token, auth, and the MCP endpoint over Streamable HTTP (JSON-RPC)."""
 import json
 
-import pytest
-from starlette.testclient import TestClient
-
-from app.main import app
-
 H = {"accept": "application/json, text/event-stream", "content-type": "application/json"}
-
-
-@pytest.fixture(scope="module")
-def client():
-    with TestClient(app) as c:
-        yield c
 
 
 def token(client, **profile):
