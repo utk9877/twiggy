@@ -120,7 +120,8 @@ async def run_intent(genie: Genie, intent: dict) -> dict:
             break
         if rec.get("awaiting_confirmation"):
             texts.append("yes")
-        elif "?" in rec["reply"]:
+        elif rec["reply"].strip():
+            # Genie offered options or asked something ("Let me know which one" has no '?'): the user lets it pick.
             texts.append(PICK)
         else:
             break

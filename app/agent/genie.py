@@ -32,6 +32,23 @@ from app.mcp_server import openai_tool_specs, run_tool
 from app.models import Dish, User
 
 MAX_STEPS = 10
+# The agent sees the same tools as MCP clients, with shorter descriptions (the rules live in the system
+# prompt and in code) to keep every request small. get_profile is redundant: the profile is in the prompt.
+AGENT_SKIP_TOOLS = {"get_profile"}
+AGENT_TOOL_DESCRIPTIONS = {
+    "search_restaurants": "Find open restaurants in the user's city (filters: query, cuisine, max_price, min_rating, "
+                          "max_eta_minutes).",
+    "get_menu": "A restaurant's menu; each dish has eta_minutes and safe_for_you.",
+    "search_dishes": "Find dishes across open restaurants; unsafe dishes for this user are hidden.",
+    "add_to_cart": "Add a dish to the cart (refused if unsafe or closed). replace_cart=true to switch restaurant.",
+    "update_cart_item": "Set a cart item's quantity; 0 removes it.",
+    "clear_cart": "Empty the cart.",
+    "view_cart": "Current cart, total and ETA.",
+    "preview_order": "Validate the cart and get a confirmation_id to show the user.",
+    "place_order": "Place the order with the preview's confirmation_id, only after the user said yes.",
+    "track_order": "Order status and timeline (latest order if no id).",
+    "cancel_order": "Cancel an order not yet out for delivery.",
+}
 # A reply that contains what looks like a tool result the model wrote itself.
 _FAKE_TOOL_JSON = re.compile(r'"(ok|confirmation_id|order_id|cart_id)"\s*:|```json', re.I)
 CART_TOOLS = {"add_to_cart", "update_cart_item", "clear_cart"}
@@ -117,9 +134,14 @@ class Genie:
 
     async def tools(self) -> list[dict]:
         if self._tools is None:
-            specs = await openai_tool_specs()
+            specs = [sp for sp in await openai_tool_specs() if sp["function"]["name"] not in AGENT_SKIP_TOOLS]
             for sp in specs:
-                sp["function"]["parameters"] = compact_schema(sp["function"]["parameters"])
+                fn = sp["function"]
+                fn["parameters"] = compact_schema(fn["parameters"])
+                fn["description"] = AGENT_TOOL_DESCRIPTIONS.get(fn["name"], fn["description"])
+                for prop in fn["parameters"].get("properties", {}).values():
+                    if len(prop.get("description", "")) > 60:
+                        prop["description"] = prop["description"][:60].rsplit(" ", 1)[0]
             self._tools = specs
         return self._tools
 
