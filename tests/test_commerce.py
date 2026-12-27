@@ -239,3 +239,9 @@ def test_non_menu_words_do_not_empty_search(make_user, call):
     assert r["count"] > 0 and "jain" in (r["note"] or "")
     for d in r["dishes"]:
         assert d["jain_friendly"] and d["veg_type"] == "veg" and "gluten" not in d["allergens"]
+
+
+def test_negated_words_are_not_searched(make_user, call):
+    uid = make_user("veg", ["peanut"])
+    r = call(uid, "search_dishes", {"query": "something spicy, no peanuts", "min_spice": 3})
+    assert r["count"] > 0 and not any("Peanut" in d["name"] for d in r["dishes"])

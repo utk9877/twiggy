@@ -106,7 +106,12 @@ def _query_terms_split(query: str | None) -> tuple[list[str], list[str]]:
     if not query:
         return [], []
     terms, ignored = [], []
-    for w in re.findall(r"[a-z]+", query.lower()):
+    q = query.lower()
+    # Drop negated words: "no peanuts", "without dairy", "allergic to soy", "gluten free", "nothing with egg".
+    q = re.sub(r"\b(no|not|non|without|except|avoid|minus|allergic to|nothing with)\s+([a-z]+)(\s+(or|and|,)\s*[a-z]+)*",
+               " ", q)
+    q = re.sub(r"\b[a-z]+[\s-]free\b", " ", q)
+    for w in re.findall(r"[a-z]+", q):
         if w in _STOP or len(w) < 3:
             continue
         w = _SYNONYMS.get(w, w)
