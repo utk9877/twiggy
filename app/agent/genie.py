@@ -261,6 +261,7 @@ class Genie:
         final_text = ""
         faked_once = False
         invented_once = False
+        empty_retry = False
         done_tools: list[dict] = []  # successful tool results this turn, for a fallback reply if the LLM fails
         try:
             for _step in range(MAX_STEPS):
@@ -300,6 +301,21 @@ class Genie:
                                 "Call search_dishes now and list only dishes it returns (if it returns none, say so).")
                     st.messages.append({"role": "user", "content": fix_msg})
                     continue
+                if not calls and not text_out.strip():
+                    # The model ended the turn with nothing to say (it happens after a tool call, or when a
+                    # reasoning model spends its whole budget thinking). Never show an empty reply.
+                    fb = "" if final_text.strip() else _fallback_reply(done_tools)
+                    if not fb and not final_text.strip() and not empty_retry:
+                        empty_retry = True
+                        st.messages.append({"role": "user", "turn": st.turn, "content": (
+                            "(system) Your reply was empty. Answer the user now, briefly.")})
+                        continue
+                    if not final_text.strip():
+                        fb = fb or "Sorry, I lost track there. Could you say that again?"
+                        st.messages.append({"role": "assistant", "content": fb, "turn": st.turn})
+                        final_text += fb
+                        yield {"type": "text", "delta": fb}
+                    break
                 assistant: dict[str, Any] = {"role": "assistant", "content": text_out or None}
                 if calls:
                     assistant["tool_calls"] = [{"id": c["id"], "type": "function",
@@ -501,6 +517,7 @@ class Genie:
         stats.models[model] = stats.models.get(model, 0) + 1
         calls: dict[int, dict] = {}
         usage_seen = False
+        any_text, finish = False, None
         async for chunk in stream:
             usage = getattr(chunk, "usage", None)
             if usage is None:  # Groq also reports usage under x_groq on the last chunk
@@ -515,10 +532,12 @@ class Genie:
                 stats.completion_tokens += _u(usage, "completion_tokens")
             if not chunk.choices:
                 continue
+            finish = getattr(chunk.choices[0], "finish_reason", None) or finish
             delta = chunk.choices[0].delta
             if delta is None:
                 continue
             if getattr(delta, "content", None):
+                any_text = True
                 yield "text", delta.content
             for tc in getattr(delta, "tool_calls", None) or []:
                 slot = calls.setdefault(tc.index, {"id": "", "name": "", "arguments": ""})
@@ -538,6 +557,8 @@ class Genie:
             out.append(c)
         if out:
             yield "tool_calls", out
+        elif not any_text:
+            log.warning("empty reply from %s (finish_reason=%s)", model, finish)
 
 
 class LLMQuotaError(RuntimeError):

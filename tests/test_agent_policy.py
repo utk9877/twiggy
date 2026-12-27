@@ -358,3 +358,24 @@ def test_fastpath_no_keeps_cart_and_places_nothing(make_user):
     assert not [e for e in ev if e["type"] == "tool_call"] and _llm_calls(ev) == 0
     assert g.state(uid, "c").pending is None
     assert run_tool(uid, "view_cart", {})["items"]
+
+
+def test_empty_model_reply_after_tools_gets_a_summary(make_user):
+    """The model ran add_to_cart, then returned an empty message: the user must still get a real reply."""
+    uid = make_user("veg")
+    g = Genie(client=FakeLLM([("tool", "add_to_cart", {"dish_id": "D0001"}), ("text", "")]), fallbacks=[])
+    ev = run(g, uid, "add a mysore masala dosa")
+    text = "".join(e["delta"] for e in ev if e["type"] == "text")
+    assert "Mysore Masala Dosa" in text and "place the order" in text
+    assert not [m for m in g.state(uid, "c").messages if m["role"] == "assistant" and not m.get("content")
+                and not m.get("tool_calls")]
+
+
+def test_empty_model_reply_without_tools_is_retried_once(make_user):
+    uid = make_user("veg")
+    g = Genie(client=FakeLLM([("text", ""), ("text", "Sure, what would you like?")]), fallbacks=[])
+    ev = run(g, uid, "hello there, I want a dosa")
+    assert "what would you like" in "".join(e["delta"] for e in ev if e["type"] == "text")
+    g2 = Genie(client=FakeLLM([("text", ""), ("text", "")]), fallbacks=[])
+    ev = run(g2, uid, "hello there, I want a dosa", conv="d")
+    assert "lost track" in "".join(e["delta"] for e in ev if e["type"] == "text")
