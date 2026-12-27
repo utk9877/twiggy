@@ -23,6 +23,7 @@ import anyio
 from openai import APIError, AsyncOpenAI, RateLimitError
 
 from app import commerce as C
+from app.agent import fastpath
 from app.agent.ambiguity import clarification_reason
 from app.agent.compact import compact_schema, for_llm
 from app.agent.prompts import system_prompt
@@ -223,11 +224,13 @@ class Genie:
         t0 = time.perf_counter()
         stats = TurnStats()
         st.turn += 1
+        negated = False
         if st.pending:
             if is_affirmative(text):
                 st.pending.yes_count += 1
             elif is_negative(text):
                 st.pending = None
+                negated = True
         cap = parse_spend_cap(text)
         if cap:
             st.spend_cap = cap
@@ -238,6 +241,13 @@ class Genie:
         ctx = await anyio.to_thread.run_sync(lambda: _context(uid))
         st.seen_names |= _collect_names(ctx["cart"]) | _collect_names(ctx["usual"])  # shown in the prompt
         sys_msg = {"role": "system", "content": system_prompt(ctx, st)}
+        fast = fastpath.plan(text, pending=st.pending is not None, was_negative=negated)
+        if fast:
+            # A turn code can answer exactly ("yes", "place the order", "track my order", ...): no LLM call.
+            async for ev in self._fast(uid, st, fast, ctx, stats):
+                yield ev
+            yield self._done(st, stats, t0)
+            return
         tools: list[dict] | None = await self.tools()
         # ASK vs ACT, decided in code: an ambiguous request gets one question and no tools this turn.
         reason = None if st.pending else clarification_reason(text, not ctx["cart"]["items"], has_history)
@@ -336,7 +346,10 @@ class Genie:
                 yield {"type": "text", "delta": fb}
             else:
                 yield {"type": "error", "message": f"{type(e).__name__}: {e}"}
-        yield {"type": "done", "latency_ms": round((time.perf_counter() - t0) * 1000), "tool_calls": stats.tool_calls,
+        yield self._done(st, stats, t0)
+
+    def _done(self, st: ConvState, stats: TurnStats, t0: float) -> dict:
+        return {"type": "done", "latency_ms": round((time.perf_counter() - t0) * 1000), "tool_calls": stats.tool_calls,
                "llm_calls": stats.llm_calls, "prompt_tokens": stats.prompt_tokens,
                "completion_tokens": stats.completion_tokens, "cost_usd": round(stats.cost_usd, 6),
                "models": stats.models, "rate_limit_wait_s": round(stats.rate_limit_wait_s, 1),
@@ -345,6 +358,37 @@ class Genie:
                                                        "total": st.pending.total,
                                                        "requires_extra": st.pending.requires_extra,
                                                        "yes_count": st.pending.yes_count}}
+
+    async def _fast(self, uid: int, st: ConvState, fast: tuple[str, dict], ctx: dict,
+                    stats: TurnStats) -> AsyncIterator[dict]:
+        """Run a fast-path turn: one tool through the normal executor and policy gate, a reply from its result."""
+        name, args = fast
+        reply, prefix = "", ""
+        if name == "cancel_order" and not args.get("order_id"):
+            args = {"order_id": await anyio.to_thread.run_sync(lambda: _latest_cancellable(uid))}
+            if not args["order_id"]:
+                name, reply = "none", "You have no order that can still be cancelled."
+        if name != "none":
+            for step in range(2):
+                call = {"id": f"fp{st.turn}_{step}", "name": name, "arguments": json.dumps(args)}
+                st.messages.append({"role": "assistant", "content": None, "tool_calls": [
+                    {"id": call["id"], "type": "function", "function": {"name": name, "arguments": call["arguments"]}}],
+                    "turn": st.turn})
+                result: dict = {}
+                async for ev in self._exec(uid, st, call, stats):
+                    if ev["type"] == "tool_result":
+                        result = ev
+                    yield ev
+                if (name == "place_order" and not result.get("ok") and result.get("blocked_by") == "commerce_rules"
+                        and re.search(r"CART_CHANGED|EXPIRED|CONFIRMATION_USED", result.get("error") or "")):
+                    # The cart changed or the preview expired since the user saw it: show a fresh preview instead.
+                    prefix = "The cart changed or the preview expired, so I didn't place it. Here's a fresh one.\n\n"
+                    name, args = "preview_order", {}
+                    continue
+                break
+            reply = prefix + fastpath.reply_for(name, result, ctx["profile"])
+        st.messages.append({"role": "assistant", "content": reply, "turn": st.turn})
+        yield {"type": "text", "delta": reply}
 
     async def _exec(self, uid: int, st: ConvState, call: dict, stats: TurnStats) -> AsyncIterator[dict]:
         name = call["name"]
@@ -594,8 +638,10 @@ def _compact(result: dict) -> str:
     return s if len(s) <= 9000 else s[:9000] + '..."(truncated)"'
 
 
-def _trim(messages: list[dict], keep: int = 24) -> list[dict]:
-    """Keep the last `keep` messages (cut at a user turn) and shrink tool output from earlier turns."""
+def _trim(messages: list[dict], keep: int = 18) -> list[dict]:
+    """Keep the last `keep` messages (cut at a user turn) and shrink tool output from earlier turns.
+    Older tool results are mostly re-sent dead weight (the reply that followed already summarised them, and the
+    dish names are tracked in st.seen_names); every token re-sent counts against Groq's per-minute limit."""
     cut = 0
     if len(messages) > keep:
         cut = len(messages) - keep
@@ -605,8 +651,8 @@ def _trim(messages: list[dict], keep: int = 24) -> list[dict]:
     last_turn = max((m.get("turn", 0) for m in msgs), default=0)
     out = []
     for m in msgs:
-        if m["role"] == "tool" and m.get("turn", 0) < last_turn and len(m["content"]) > 400:
-            m = {**m, "content": m["content"][:400] + '..."(older result truncated)"'}
+        if m["role"] == "tool" and m.get("turn", 0) < last_turn and len(m["content"]) > 240:
+            m = {**m, "content": m["content"][:240] + '..."(older result truncated)"'}
         out.append(m)
     return out
 
@@ -620,6 +666,12 @@ def _drop_dangling_tool_calls(messages: list[dict]) -> None:
                 if tc["id"] not in answered:
                     messages.append({"role": "tool", "tool_call_id": tc["id"],
                                      "content": '{"ok":false,"error":"interrupted"}'})
+
+
+def _latest_cancellable(uid: int) -> str | None:
+    with session_scope() as s:
+        orders = C.list_orders(s, s.get(User, uid), limit=5).orders
+        return next((o.order_id for o in orders if o.can_cancel), None)
 
 
 def _context(uid: int) -> dict:

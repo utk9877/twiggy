@@ -104,14 +104,19 @@ def test_stated_budget_is_a_hard_cap(make_user):
 
 
 def test_cart_change_invalidates_pending_yes(make_user):
+    """The cart changes after the preview (another tab, a group-order friend): "yes" must not place the old
+    preview; the user gets a fresh preview instead."""
+    from app.mcp_server import run_tool
     uid = make_user("veg")
     g = Genie(client=FakeLLM([("tool", "add_to_cart", {"dish_id": "D0001"}), ("tool", "preview_order", {}),
-                              ("text", "Shall I?"),
-                              ("tool", "update_cart_item", {"dish_id": "D0001", "quantity": 2}),
-                              ("tool", "place_order", {"confirmation_id": "x"}), ("text", "?")]), fallbacks=[])
+                              ("text", "Shall I?")]), fallbacks=[])
     run(g, uid, "masala dosa")
+    run_tool(uid, "update_cart_item", {"dish_id": "D0001", "quantity": 2})
     ev = run(g, uid, "yes")
     assert not results(ev, "place_order")[0]["ok"]
+    assert results(ev, "preview_order")[0]["ok"]   # fresh preview, no order
+    assert "fresh" in "".join(e["delta"] for e in ev if e["type"] == "text")
+    assert g.state(uid, "c").pending is not None
 
 
 def test_ambiguous_request_gets_no_tools(make_user):
@@ -283,3 +288,73 @@ def test_real_dishes_are_not_flagged(make_user):
                    ("text", "should not be needed")])
     ev = run(Genie(client=llm, fallbacks=[]), uid, "masala dosa options")
     assert "retract" not in [e["type"] for e in ev]
+
+
+# ---------------------------------------------------------------- fast paths (no LLM call)
+def test_fastpath_phrasings():
+    from app.agent.fastpath import plan
+    P = lambda t, pending=False: (plan(t, pending=pending, was_negative=False) or ("llm",))[0]  # noqa: E731
+    for t in ["place the order", "checkout", "review my cart and place the order", "confirm my order please",
+              "Review my cart and show me the order preview. Warn me about anything: budget, the ₹2,000 limit, "
+              "allergies or diet, closed restaurants, separate deliveries."]:
+        assert P(t) == "preview_order", t
+    for t in ["track my order", "where is my order?", "track ORD-1A2B3C4D", "mera order kahan hai", "order status"]:
+        assert P(t) == "track_order", t
+    assert plan("track ORD-1A2B3C4D", pending=False, was_negative=False)[1] == {"order_id": "ORD-1A2B3C4D"}
+    for t in ["cancel my order", "cancel order ORD-1A2B3C4D", "cancel ORD-1A2B3C4D"]:
+        assert P(t) == "cancel_order", t
+    assert P("show my cart") == "view_cart" and P("what's in my cart?") == "view_cart"
+    assert P("yes", pending=True) == "place_order" and P("haan", pending=True) == "place_order"
+    # anything with more in it goes to the model
+    for t in ["yes", "place the order for paneer biryani", "track my order and add a dessert", "add a dosa",
+              "cancel the biryani", "where is the best biryani?", "show me the cart and suggest a drink"]:
+        assert P(t) == "llm", t
+    assert plan("no", pending=False, was_negative=True)[0] == "none"
+
+
+def _llm_calls(ev):
+    return next(e for e in ev if e["type"] == "done")["llm_calls"]
+
+
+def test_fastpath_checkout_yes_track_cancel_without_llm(make_user):
+    from app.mcp_server import run_tool
+    uid = make_user("veg")
+    run_tool(uid, "add_to_cart", {"dish_id": "D0001"})
+    g = Genie(client=FakeLLM([]), fallbacks=[])  # any LLM call would fail the test
+    ev = run(g, uid, "place the order")
+    assert results(ev, "preview_order")[0]["ok"] and _llm_calls(ev) == 0
+    text = "".join(e["delta"] for e in ev if e["type"] == "text")
+    assert "Shall I place this order?" in text and "✅" in text
+    ev = run(g, uid, "yes")
+    o = results(ev, "place_order")[0]
+    assert o["ok"] and _llm_calls(ev) == 0
+    assert "cancel until" in "".join(e["delta"] for e in ev if e["type"] == "text")
+    ev = run(g, uid, "track my order")
+    assert results(ev, "track_order")[0]["ok"] and _llm_calls(ev) == 0
+    ev = run(g, uid, "cancel my order")
+    c = results(ev, "cancel_order")[0]
+    assert c["ok"] and c["result"]["order_id"] == o["result"]["order_id"] and _llm_calls(ev) == 0
+
+
+def test_fastpath_high_value_still_needs_two_yeses(make_user):
+    from app.mcp_server import run_tool
+    uid = make_user("veg")
+    run_tool(uid, "add_to_cart", {"dish_id": "D0001", "quantity": 7})  # ₹2,401
+    g = Genie(client=FakeLLM([]), fallbacks=[])
+    run(g, uid, "checkout")
+    first = run(g, uid, "yes")
+    assert not results(first, "place_order")[0]["ok"]
+    assert "second yes" in "".join(e["delta"] for e in first if e["type"] == "text")
+    assert results(run(g, uid, "yes"), "place_order")[0]["ok"]
+
+
+def test_fastpath_no_keeps_cart_and_places_nothing(make_user):
+    from app.mcp_server import run_tool
+    uid = make_user("veg")
+    run_tool(uid, "add_to_cart", {"dish_id": "D0001"})
+    g = Genie(client=FakeLLM([]), fallbacks=[])
+    run(g, uid, "place the order")
+    ev = run(g, uid, "no")
+    assert not [e for e in ev if e["type"] == "tool_call"] and _llm_calls(ev) == 0
+    assert g.state(uid, "c").pending is None
+    assert run_tool(uid, "view_cart", {})["items"]

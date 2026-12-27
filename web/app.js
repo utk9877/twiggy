@@ -76,14 +76,16 @@ async function boot() {
   $$(".mcp-url-inline").forEach((e) => (e.textContent = location.origin + "/mcp"));
   if (!state.token) return show("auth");
   try {
-    state.profile = await api("/api/me");
+    // one round trip for everything the chat needs (each one costs ~0.3 s from India to the host)
+    const b = await api("/api/bootstrap");
+    state.profile = b.me;
     $("#nav").hidden = false;
     $("#who").textContent = state.profile.name || state.profile.email;
     renderProfileMini();
     show("chat");
-    refreshCart();
-    greet(); loadSuggestions(); startRolling();
-    resumeTracking();
+    state.group = b.group; renderCart(b.cart);
+    greet(); loadSuggestions(b.suggestions); startRolling();
+    if (b.live_order_id) track(b.live_order_id);
   } catch { show("auth"); }
 }
 
@@ -217,7 +219,7 @@ function renderCart(cart) {
     `<div class="totals"><span>Total</span><span>₹${cart.total}</span></div>` +
     cart.warnings.filter((w) => !w.startsWith("Dishes from")).map((w) => `<div class="warn">⚠ ${esc(w)}</div>`).join("") +
     `<button class="btn btn-primary review-btn" id="review-order">Review &amp; order</button>` +
-    `<div class="small muted" style="margin-top:6px">Genie checks the cart (budget, allergies, deliveries) and shows a preview. Nothing is placed until you say yes.</div>` + groupBox(cart);
+    `<div class="small muted" style="margin-top:6px">Checks budget, allergies and deliveries, then shows a preview. Nothing is placed until you say yes.</div>` + groupBox(cart);
   wireGroupBox();
   $$(".qty button", el).forEach((b) => b.onclick = async () => {
     try { const r = await api(`/api/cart/items/${b.dataset.d}`, { method: "PATCH", body: { quantity: Number(b.dataset.q) } }); renderCart(r.cart); }
@@ -227,7 +229,7 @@ function renderCart(cart) {
   if (rv) rv.onclick = reviewCart;
 }
 // Cart-side checkout: Genie reviews the cart and previews it; if Genie is unavailable, preview directly.
-const REVIEW_MSG = "Review my cart and show me the order preview. Warn me about anything: budget, the ₹2,000 limit, allergies or diet, closed restaurants, separate deliveries.";
+const REVIEW_MSG = "Review my cart and show me the order preview";  // answered in code (fast path), instantly
 async function reviewCart() {
   if (state.busy) return;
   show("chat");
@@ -307,8 +309,9 @@ async function loadOrders() {
 const FALLBACK_SUGS = [{ emoji: "🍛", tag: "Dinner", text: "suggest dinner" }, { emoji: "⚡", tag: "Quick bites", text: "what arrives in 30 minutes?" },
   { emoji: "💸", tag: "Pocket-friendly", text: "best dishes under ₹200" }, { emoji: "👥", tag: "With friends", text: "start a group order" }];
 const roll = { list: [], at: 0, timer: null, paused: false, tryAt: 0 };
-async function loadSuggestions() {
-  try { roll.list = (await api("/api/suggestions")).suggestions; } catch { roll.list = []; }
+async function loadSuggestions(preloaded) {
+  if (preloaded) roll.list = preloaded;
+  else { try { roll.list = (await api("/api/suggestions")).suggestions; } catch { roll.list = []; } }
   if (!roll.list.length) roll.list = FALLBACK_SUGS;
   // chips show 0..3; the "Try" line and the ghost prompt start further along, so all three differ
   roll.at = 0; roll.tryAt = 5; renderSuggestions(true); rotateTry();

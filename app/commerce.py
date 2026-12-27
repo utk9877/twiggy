@@ -138,9 +138,26 @@ def _city_for(user: User, city: str | None) -> str:
     return normalize_city(city) or user.city
 
 
+_CATALOGUE: dict[str, list[Restaurant]] = {}
+
+
 def _load_restaurants(s: Session, city: str) -> list[Restaurant]:
-    return list(s.scalars(select(Restaurant).where(Restaurant.city == city)
-                          .options(selectinload(Restaurant.dishes)).order_by(Restaurant.id)))
+    """A city's restaurants with their dishes, read-only. The catalogue never changes at runtime (it is seeded from
+    the dataset), so it is loaded once per city into detached objects and reused: search no longer rebuilds ~500
+    ORM objects per call, which matters on a 0.1-CPU host. Loaded in its own session so request sessions are
+    never affected; callers must only read these objects."""
+    rs = _CATALOGUE.get(city)
+    if rs is None:
+        from app.db import session_scope
+        with session_scope() as own:
+            rs = list(own.scalars(select(Restaurant).where(Restaurant.city == city)
+                                  .options(selectinload(Restaurant.dishes)).order_by(Restaurant.id)))
+            for r in rs:
+                for d in r.dishes:
+                    own.expunge(d)
+                own.expunge(r)
+        _CATALOGUE[city] = rs
+    return rs
 
 
 # ---------------------------------------------------------------- search & menus

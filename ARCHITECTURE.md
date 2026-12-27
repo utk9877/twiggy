@@ -76,10 +76,15 @@ commerce module**.
    (dish cards shown → "add X from Y"; item added → "review my cart and place the order"; order placed →
    "track my order"); Tab sends it. It is never a confirmation and is empty while a preview waits for a
    yes, so Tab can't place an order.
-6. **Cart-side checkout**: the cart panel's **Review & order** sends Genie a fixed review request; Genie
-   calls `preview_order` and lists issues (over budget and by how much, above ₹2,000, separate
-   deliveries). If Genie is unavailable the page previews through REST instead, with the same
-   confirmation rules.
+6. **Cart-side checkout**: the cart panel's **Review & order** sends a fixed review request, which takes a
+   fast path: `preview_order`, then a review listing every issue (over budget and by how much, above ₹2,000,
+   separate deliveries). If the chat fails, the page previews through REST instead, with the same rules.
+7. **Fast paths** (`agent/fastpath.py`): a whole message that is "yes"/"no" to a pending preview, "place the
+   order", "track my order", "cancel my order" or "show my cart" is answered without the LLM. The tool runs
+   through the same `_exec` (policy gate, commerce rules) and both the call and the reply are written into the
+   history, so later model turns know what happened. Anything with more in it goes to the model.
+8. **Page load**: `GET /api/bootstrap` returns profile, cart, open group order, the order to keep tracking and
+   suggestions in one round trip.
 
 ## Data model
 
@@ -229,5 +234,12 @@ blocked every time.
 * **Asset caching.** Pages reference `/static/<file>?v=<content hash>` and static files are sent with
   `Cache-Control: no-cache` (ETag revalidation): a few 304s per load in exchange for never running a stale
   `app.js` after a deploy.
+* **Fast paths in code vs. the model for everything.** Confirming, tracking and cancelling have exactly one
+  right tool call, so asking the model costs two calls and, on the free tier, often a minute of rate-limit
+  waiting for no gain. The cost is fixed English wording for those replies (Hinglish users get an English
+  summary) and a list of phrasings to maintain; a message that doesn't match exactly still reaches the model.
+* **In-memory catalogue.** Restaurants and dishes are loaded once per city into detached objects. Correct
+  only because nothing changes them at runtime (seeded from the dataset); an admin edit would need a restart
+  or a cache clear.
 * **Groq free tier.** 8k tokens/min and about 100 requests/day per model shaped the design: compact
   schemas, trimmed results, model fallback, and rate-limit waits reported separately in the evals.

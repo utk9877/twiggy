@@ -343,6 +343,20 @@ def health():
     return {"ok": True}
 
 
+# --------------------------------------------------------------------------- page bootstrap
+@api.get("/api/bootstrap", tags=["genie"])
+def bootstrap(uid: int = Depends(current_user_id)):
+    """Everything the chat page needs on load, in one round trip (profile, cart, open group order, the order to
+    keep tracking, suggestions) instead of five. From India each round trip to the host costs ~0.3 s."""
+    from app import suggest
+    with session_scope() as s:
+        user = s.get(User, uid)
+        orders = C.list_orders(s, user, limit=5).orders
+        live = next((o.order_id for o in orders if o.status not in ("DELIVERED", "CANCELLED")), None)
+        return {"me": C.profile(user).model_dump(mode="json"), "cart": C.view_cart(s, user).model_dump(mode="json"),
+                "group": GRP.host_view(s, user), "live_order_id": live, "suggestions": suggest.build(s, user)}
+
+
 # --------------------------------------------------------------------------- rolling suggestions
 @api.get("/api/suggestions", tags=["genie"])
 def suggestions(uid: int = Depends(current_user_id)):
@@ -460,16 +474,28 @@ class _Static(StaticFiles):
 
     async def get_response(self, path, scope):
         resp = await super().get_response(path, scope)
-        resp.headers["Cache-Control"] = "no-cache"
+        # Pages link assets as /static/x?v=<content hash>: that URL can never change content, so browsers may keep
+        # it for a year without asking again. Unversioned URLs are revalidated (ETag) on every load.
+        versioned = b"v=" in (scope.get("query_string") or b"")
+        resp.headers["Cache-Control"] = "public, max-age=31536000, immutable" if versioned else "no-cache"
         return resp
 
 
 api.mount("/static", _Static(directory=WEB), name="static")
 
 
+_PAGES: dict[str, str] = {}
+
+
 def _page(name: str) -> HTMLResponse:
     """Serve an HTML page with versioned asset URLs (?v=<content hash>), so a new deploy can't be masked by
-    a cached app.js or style.css."""
+    a cached app.js or style.css. Built once per process: the files only change with a deploy."""
+    if name not in _PAGES:
+        _PAGES[name] = _build_page(name)
+    return HTMLResponse(_PAGES[name], headers={"Cache-Control": "no-cache"})
+
+
+def _build_page(name: str) -> str:
     import hashlib
     import re as _re
     html = (WEB / name).read_text()
@@ -478,8 +504,7 @@ def _page(name: str) -> HTMLResponse:
         f = WEB / m.group(2)
         v = hashlib.sha1(f.read_bytes()).hexdigest()[:10] if f.exists() else "0"
         return f'{m.group(1)}/static/{m.group(2)}?v={v}"'
-    html = _re.sub(r'((?:src|href)=")/static/([\w.-]+)"', stamp, html)
-    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
+    return _re.sub(r'((?:src|href)=")/static/([\w.-]+)"', stamp, html)
 
 
 @api.get("/", include_in_schema=False)

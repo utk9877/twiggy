@@ -103,3 +103,22 @@ def test_whisper_hallucinations_are_dropped():
     assert _clean_transcript(NS(segments=[{"text": "paneer biryani", "no_speech_prob": 0.9, "avg_logprob": -0.2}])) == ""
     assert _clean_transcript(NS(segments=[{"text": " paneer biryani", "no_speech_prob": 0.05,
                                            "avg_logprob": -0.3}])) == "paneer biryani"
+
+
+def test_bootstrap_returns_everything_the_page_needs(client):
+    tok = token(client)
+    H = {"authorization": f"Bearer {tok}"}
+    b = client.get("/api/bootstrap", headers=H).json()
+    assert set(b) == {"me", "cart", "group", "live_order_id", "suggestions"}
+    assert b["me"] == client.get("/api/me", headers=H).json()
+    assert b["cart"]["items"] == [] and b["suggestions"]
+    assert client.get("/api/bootstrap").status_code == 401
+
+
+def test_versioned_assets_are_immutable(client):
+    html = client.get("/").text
+    import re
+    url = re.search(r'/static/app\.js\?v=[0-9a-f]+', html).group(0)
+    assert "immutable" in client.get(url).headers["cache-control"]
+    assert client.get("/static/app.js").headers["cache-control"] == "no-cache"
+    assert client.get("/").headers["cache-control"] == "no-cache"

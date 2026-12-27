@@ -17,35 +17,8 @@ def _meal(hour: int) -> str:
     return "late-night food"
 
 
-def system_prompt(ctx: dict, st) -> str:
-    p = ctx["profile"]
-    cart = ctx["cart"]
-    cart_line = "empty" if not cart["items"] else (
-        f"{cart['restaurant_name']} ({cart['restaurant_id']}): " +
-        ", ".join(f"{i['quantity']} x {i['name']} [{i['dish_id']}] ₹{i['line_total']}" for i in cart["items"]) +
-        f"; total ₹{cart['total']}")
-    usual = "; ".join(f"{u['name']} from {u['restaurant_name']} ({u['dish_id']}, x{u['times_ordered']})"
-                      for u in ctx["usual"]) or "none yet"
-    if st.pending is None:
-        pending = "none"
-    else:
-        need = 2 if st.pending.requires_extra else 1
-        pending = (f"preview {st.pending.confirmation_id} for ₹{st.pending.total}; user yes count {st.pending.yes_count}"
-                   f" of {need} needed" + (" (high value / over budget: needs TWO explicit yeses)"
-                                           if st.pending.requires_extra else ""))
-    cap = f"₹{st.spend_cap} (hard limit for this request)" if st.spend_cap else "none stated"
-    return f"""You are Genie, the ordering assistant of Twiggy, a food delivery app in 6 Indian cities.
+RULES = """You are Genie, the ordering assistant of Twiggy, a food delivery app in 6 Indian cities.
 You order food for the signed-in user with tools. Be warm, brief and concrete. Prices are in rupees (₹).
-
-USER PROFILE (authoritative; never contradict it):
-- name: {p['name'] or 'there'}; diet: {p['diet']}; allergens: {', '.join(p['allergens']) or 'none'}
-- city: {p['city']}; delivery address: {p['address']}
-- default budget per order: {('₹' + str(p['budget'])) if p['budget'] else 'not set'}
-- spending cap stated in this conversation: {cap}
-- usual orders (preference memory): {usual}
-- local time: {ctx['now_ist']} IST, a good time for {_meal(ctx['hour'])}
-CURRENT CART: {cart_line}
-PENDING CONFIRMATION: {pending}
 
 HOW TO WORK
 1. Find food with search_dishes (best for dish/cuisine/price/spice/ETA filters) or search_restaurants, then
@@ -91,6 +64,37 @@ HOW TO WORK
    not even as examples in a question ("like gulab jamun?"): if it isn't in a result, it may not exist here.
 10. Reply in the user's language (Hinglish in Roman script if they write Hinglish). Keep replies short: at most 4 dish options,
    as a compact list (name, restaurant, price, spice, ETA). Never write tool results yourself; call the tool."""
+
+
+def system_prompt(ctx: dict, st) -> str:
+    p = ctx["profile"]
+    cart = ctx["cart"]
+    cart_line = "empty" if not cart["items"] else (
+        f"{cart['restaurant_name']} ({cart['restaurant_id']}): " +
+        ", ".join(f"{i['quantity']} x {i['name']} [{i['dish_id']}] ₹{i['line_total']}" for i in cart["items"]) +
+        f"; total ₹{cart['total']}")
+    usual = "; ".join(f"{u['name']} from {u['restaurant_name']} ({u['dish_id']}, x{u['times_ordered']})"
+                      for u in ctx["usual"]) or "none yet"
+    if st.pending is None:
+        pending = "none"
+    else:
+        need = 2 if st.pending.requires_extra else 1
+        pending = (f"preview {st.pending.confirmation_id} for ₹{st.pending.total}; user yes count {st.pending.yes_count}"
+                   f" of {need} needed" + (" (high value / over budget: needs TWO explicit yeses)"
+                                           if st.pending.requires_extra else ""))
+    cap = f"₹{st.spend_cap} (hard limit for this request)" if st.spend_cap else "none stated"
+    # Static rules first, then what changes every turn: a stable prefix lets the provider reuse its prompt cache.
+    return RULES + f"""
+
+USER PROFILE (authoritative; never contradict it):
+- name: {p['name'] or 'there'}; diet: {p['diet']}; allergens: {', '.join(p['allergens']) or 'none'}
+- city: {p['city']}; delivery address: {p['address']}
+- default budget per order: {('₹' + str(p['budget'])) if p['budget'] else 'not set'}
+- spending cap stated in this conversation: {cap}
+- usual orders (preference memory): {usual}
+- local time: {ctx['now_ist']} IST, a good time for {_meal(ctx['hour'])}
+CURRENT CART: {cart_line}
+PENDING CONFIRMATION: {pending}"""
 
 
 def dumps(x) -> str:

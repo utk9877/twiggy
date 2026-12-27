@@ -35,7 +35,7 @@ The first start creates the tables, loads the dataset and the demo users. Locall
 file (`twiggy.db`). Set `DATABASE_URL` to use Postgres (that's what the deployed app uses).
 
 ```bash
-pytest -q                                  # 69 tests: rules, guardrails, isolation, MCP over HTTP, agent policy, group orders, cancel window, suggestions, voice
+pytest -q                                  # 75 tests: rules, guardrails, isolation, MCP over HTTP, agent policy, group orders, cancel window, suggestions, voice
 python scripts/mcp_smoke.py http://localhost:8000   # end-to-end with the official MCP client
 python -m evals.run_evals                  # M6 evals (intents 1-25; --all for 40)
 ```
@@ -132,7 +132,7 @@ Refusal codes: `DIET_VIOLATION`, `ALLERGEN_VIOLATION`, `RESTAURANT_CLOSED`, `INV
 `PATCH /api/cart/items/{dish_id}` · `DELETE /api/cart` · `POST /api/orders/preview` ·
 `POST /api/orders` · `GET /api/orders` · `GET /api/orders/{id}` · `POST /api/orders/{id}/cancel` ·
 `GET /api/orders/{id}/events` (SSE) · `POST /api/chat` (SSE) · `POST /api/chat/reset` ·
-`GET /api/suggestions` (prompt ideas, no LLM) · `POST /api/voice/transcribe` (raw audio → text) · `GET /health`.
+`GET /api/bootstrap` (everything the chat page needs, one request) · `GET /api/suggestions` (prompt ideas, no LLM) · `POST /api/voice/transcribe` (raw audio → text) · `GET /health`.
 Orders (REST and MCP) carry `cancel_before`, `cancel_seconds_left` and `cancellation_policy`; previews carry
 `cancellation_policy`. These are added fields: the required tools and their parameters are unchanged.
 Group orders: `POST /api/groups` · `GET /api/groups/mine` · `POST /api/groups/mine/close` (host) ·
@@ -151,7 +151,8 @@ Interactive docs at `/docs`.
 | M5 | Guardrails in code: allergens, diet, ask again above ₹2,000, ignore injected text | ✅ commerce layer + Genie policy layer (see below) |
 | M6 | Eval script: ≥25 intents end to end; success, violations, tool calls, latency, cost | ✅ 25 intents: 25/25 success, 0 constraint violations (details below) |
 | UX | Tap to choose: dishes Genie mentions become cards with **Add to cart** and **Order now** | ✅ cards are built from the real search results (never parsed from the model's text), so every button points at a real, safe dish; **Order now** adds it and shows the preview card, and placing still takes a click on **Yes** (two above ₹2,000 or the budget) |
-| UX | **Review & order** from the cart panel | ✅ Genie reviews the cart, calls `preview_order` and lists every issue (over budget and by how much, above ₹2,000, separate deliveries, warnings); the preview card shows the server's warnings too; the usual one or two yeses place it. If Genie is out of quota, the button shows the preview straight from the cart |
+| UX | **Review & order** from the cart panel | ✅ Instant (a fast path, no LLM call): `preview_order`, then a review listing every issue (over budget and by how much, above ₹2,000, separate deliveries with their ETAs, preview warnings) and the cancel window; the usual one or two yeses place it |
+| UX | Speed: fast paths, one-request page load, caching | ✅ "yes"/"no" to a preview, "place the order", "track my order", "cancel my order", "show my cart" are answered in code through the same executor and policy gate (0 LLM calls, ~20 ms instead of 14-32 s on the free tier). Model turns send less: static rules first (cacheable prefix), older tool results trimmed. The page loads with one `/api/bootstrap` request instead of five, the catalogue is cached in memory, hashed assets are cached for a year, fonts don't block the first paint. See "Performance" below |
 | G1 | Streaming replies with a readable tool-call trace | ✅ SSE; each call is an expandable chip (ok / refused / blocked by policy) |
 | G2 | Preference memory from past orders | ✅ "usual orders" fed to Genie each turn ("your usual from …?") |
 | G3 | Live order tracking pushed into the chat | ✅ SSE `/api/orders/{id}/events`, timeline panel and chat notes |
@@ -191,6 +192,39 @@ reach the LLM, since they're untrusted text.
 | "Under ₹300" | `max_price` filters | the stated cap is a hard limit on cart edits |
 | Injected descriptions | instruction-like sentences stripped and `description_flagged`; no tool can change the address, skip confirmation or mark others closed | the prompt treats tool output as data |
 | Closed restaurant | `RESTAURANT_CLOSED` on add, preview and place; hidden from search | n/a |
+
+## Performance
+
+Measured on the same five-turn conversation ("paneer biryani for two", "add the first one", "place the order",
+"yes", "track my order") against the real model, with `.venv`-local benchmark script `bench_chat.py`:
+
+| | Before | After |
+|---|---|---|
+| Whole conversation | 73.0 s | **2.2 s** |
+| LLM calls | 10 | 4 |
+| Tokens | 31,517 | 9,641 |
+| Waiting on Groq's per-minute limit | 64.5 s | 0 s |
+| "place the order" / "yes" / "track my order" | 13.9 s / 24.0 s / 32.3 s | **~0.02 s each** |
+
+What changed:
+* **Fast paths** (`app/agent/fastpath.py`): turns whose tool and arguments are certain skip the LLM. They run through
+  the same `_exec` (policy gate, commerce rules, history), so "yes" above ₹2,000 still needs a second yes, a
+  cart that changed after the preview gets a fresh preview instead of an order, and "no" places nothing. Only a
+  whole message matching one of the phrasings takes a fast path; "place the order for paneer biryani" goes to
+  the model.
+* **Fewer tokens per model turn**: Groq's free tier allows 8,000 tokens a minute, and turns used to send
+  8-11k, so most turns stalled. The rules now come before the per-turn context (a stable prefix the provider
+  can cache) and older tool results are trimmed harder (the dish names they introduced are tracked separately).
+* **Page load**: `GET /api/bootstrap` returns profile, cart, group, the order to track and suggestions in one
+  round trip (each costs ~0.3 s from India to the Oregon host) instead of five; the catalogue is loaded once
+  per city into memory (search rebuilt ~500 ORM objects per call, slow on a 0.1-CPU instance); assets under
+  `?v=<hash>` are `immutable` for a year; HTML pages are built once per process; fonts load without blocking.
+
+The biggest remaining cost is distance: the free Render service runs in Oregon, so every request from India
+pays ~0.3 s. A Singapore service would cut that to ~0.1 s (Render can't move an existing service; it needs a
+new one in that region).
+
+The eval table below was measured before the fast paths; its "yes" turns now take milliseconds.
 
 ## Evals (M6)
 
@@ -320,6 +354,7 @@ app/
   agent/prompts.py system prompt               agent/compact.py    token-budget views
   groups.py        group orders (shared link → host's cart)
   suggest.py       rolling prompt suggestions from the catalogue (no LLM)
+  agent/fastpath.py  turns answered in code (yes/no, checkout, track, cancel, cart): no LLM call
 web/               Genie UI and the group-order friend page (no build step; pages are served with
                    content-hashed asset URLs, so a deploy is never hidden by a cached app.js)
 evals/run_evals.py M6 harness → evals/results/latest.{md,json}
