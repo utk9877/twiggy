@@ -151,3 +151,10 @@ def test_repeat_preview_keeps_confirmations(make_user):
     run(g, uid, "yes")            # model needlessly previews again; the first yes must still count
     ev = run(g, uid, "yes")
     assert results(ev, "place_order")[0]["ok"]
+
+
+def test_compact_schema_keeps_optionals_nullable():
+    from app.agent.compact import compact_schema
+    s = compact_schema({"type": "object", "properties": {"max_price": {"anyOf": [{"type": "integer"}, {"type": "null"}],
+                                                                       "default": None, "title": "Max Price"}}})
+    assert s["properties"]["max_price"] == {"type": ["integer", "null"]}

@@ -7,17 +7,21 @@ from datetime import datetime, timedelta, timezone
 
 
 def compact_schema(schema: dict) -> dict:
-    """anyOf[X, null] -> X, drop titles/defaults. Saves ~40% of tool-spec tokens."""
+    """anyOf[X, null] -> type [X, null], drop titles/defaults. Saves ~40% of tool-spec tokens."""
     s = copy.deepcopy(schema)
 
     def walk(node):
         if isinstance(node, dict):
             if "anyOf" in node:
                 opts = [o for o in node["anyOf"] if o.get("type") != "null"]
-                if len(opts) == 1:
+                nullable = len(opts) < len(node["anyOf"])
+                if len(opts) == 1 and isinstance(opts[0].get("type"), str):
                     rest = {k: v for k, v in node.items() if k != "anyOf"}
+                    merged = {**opts[0], **rest}
+                    if nullable:  # keep null allowed: models send null for unused optionals, Groq validates strictly
+                        merged["type"] = [opts[0]["type"], "null"]
                     node.clear()
-                    node.update({**opts[0], **rest})
+                    node.update(merged)
             node.pop("title", None)
             node.pop("default", None)
             for v in list(node.values()):
