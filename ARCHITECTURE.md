@@ -14,7 +14,8 @@ flowchart LR
     DISP{ASGI dispatcher}
     AUTHMW[BearerAuthASGI<br/>401 without a valid user token]
     MCP[MCP server /mcp<br/>MCPServer, Streamable HTTP, stateless<br/>13 typed tools]
-    REST[REST API /api/*<br/>auth, profile, catalogue, cart, orders,<br/>/api/eval/token, SSE tracking]
+    REST[REST API /api/*<br/>auth, profile, catalogue, cart, orders,<br/>/api/eval/token, SSE tracking,<br/>suggestions, voice]
+    SUG[suggest.py<br/>prompt ideas from the catalogue]
     GENIE[Genie agent /api/chat<br/>LLM loop + code policy layer]
     EXEC[run_tool executor<br/>one transaction per tool call]
     COM[commerce.py<br/>search, ETA, cart, preview/confirm,<br/>order lifecycle]
@@ -24,6 +25,7 @@ flowchart LR
 
   DB[(Postgres on Render<br/>SQLite locally)]
   LLM[Groq<br/>gpt-oss-120b,<br/>Qwen and gpt-oss-20b fallbacks]
+  STT[Groq Whisper<br/>whisper-large-v3-turbo]
 
   CD & GT -->|Bearer token| DISP
   WEB -->|Bearer token| DISP
@@ -31,6 +33,8 @@ flowchart LR
   DISP -->|/api, /| REST
   REST --> EXEC
   REST --> GENIE
+  REST --> SUG --> COM
+  REST -->|mic audio| STT
   GENIE -->|same tool schemas, from mcp.list_tools| LLM
   GENIE -->|gated tool calls| EXEC
   EXEC --> COM --> GR
@@ -57,7 +61,25 @@ commerce module**.
    `get_profile` (the profile is already in its prompt) to save tokens. It executes them through the
    same `run_tool`.
 3. **Live tracking (G3)**: `GET /api/orders/{id}/events?token=...` is an SSE stream that pushes
-   every status change. The page also writes each change into the chat.
+   every status change. The page also writes each change into the chat, and the tracking card counts
+   down to `cancel_before` and drops the Cancel button when it passes.
+4. **Voice**: the page records with `MediaRecorder`, stops after ~1.5 s of silence (or 20 s, or a second
+   tap) and posts the raw audio to `POST /api/voice/transcribe`, which calls Groq Whisper with a
+   Hinglish-aware prompt. Segments Whisper marks as non-speech or low-confidence, and its known
+   hallucinations ("Thanks for watching"), are dropped; the text is then sent like a typed message.
+   Replies are read aloud with the browser's own speech synthesis. Recording in the page, rather than the
+   Web Speech API, is what makes the mic work in Brave and Firefox.
+5. **Suggestions and the next prompt, without the LLM**: `GET /api/suggestions` builds prompt ideas from
+   the catalogue for this user (open restaurants in their city, dishes that pass their diet and allergens,
+   real price and ETA percentiles, the time of day in IST), so a suggestion never leads to "we don't have
+   that". The page rolls them as chips. After each turn the page also picks a likely next message by rules
+   (dish cards shown → "add X from Y"; item added → "review my cart and place the order"; order placed →
+   "track my order"); Tab sends it. It is never a confirmation and is empty while a preview waits for a
+   yes, so Tab can't place an order.
+6. **Cart-side checkout**: the cart panel's **Review & order** sends Genie a fixed review request; Genie
+   calls `preview_order` and lists issues (over budget and by how much, above ₹2,000, separate
+   deliveries). If Genie is unavailable the page previews through REST instead, with the same
+   confirmation rules.
 
 ## Data model
 
@@ -79,7 +101,7 @@ users ──< api_tokens        (sha256(token) only, label web|mcp|eval, expires
 | `dishes` | dataset ids `D0001..D3000`, `veg_type`, `jain_friendly`, `spice_level`, `allergens` JSON, `price`, `prep_minutes` |
 | `cart_items` | `(user_id, dish_id)` unique, `quantity` |
 | `confirmations` | `cnf_<random>`, `user_id`, SHA-256 fingerprint of (user, address, sorted dish×qty), `expires_at` (10 min), `used_at` |
-| `orders` | `ORD-XXXXXXXX`, `user_id`, `status`, totals, `eta_minutes`, `address` snapshot |
+| `orders` | `ORD-XXXXXXXX`, `user_id`, `status`, totals, `eta_minutes`, `address` snapshot, `placed_at`. `cancel_before` is derived from `placed_at` and the simulator's stage length, not stored, so it can't drift from what `cancel_order` enforces |
 | `order_events` | `(order_id, status, at)` |
 | `group_orders` | random link code, `host_id`, `restaurant_id`, `status` (open/ordered/closed), `order_id`, `expires_at` (3 h) |
 | `group_contributions` | `(group_id, name, dish_id, quantity)`: who added what, for display only |
@@ -103,6 +125,9 @@ so ids can't be probed). Tests cover both (`test_orders_are_isolated`, `test_con
 | Group orders | `groups.guest_add` | a friend's dish goes through the same `add_to_cart` on the host's cart, so all the rules above apply; the friend's own allergies are checked too; a dish added after the host's preview voids it via the cart fingerprint |
 | Multi-restaurant cart | `commerce.add_to_cart` / `place_order` | up to 3 restaurants per cart; one preview, one confirmation and one yes cover the whole cart; checkout creates one order per restaurant. Extra orders get a child confirmation record that's already used, so `orders.confirmation_id` stays unique and nothing can be replayed. Genie may only use `replace_cart` when the user's message asks to start over |
 | Order lifecycle | `commerce.advance_order` | PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED, one stage per `SIM_STAGE_SECONDS`; cancel allowed before OUT_FOR_DELIVERY |
+| Cancel-before time | `commerce.cancel_deadline` / `_cancel_info` | `placed_at` + 3 × `SIM_STAGE_SECONDS`, the moment the simulator hands the order to the rider; shown in IST on the order, preview, Genie's reply and the tracking card; a late `cancel_order` says when the window closed |
+| No invented dishes | `genie._invented_dishes` | Genie remembers every dish and restaurant name real tool results returned in the conversation; a reply offering a priced dish outside that set is retracted and the model must search first |
+| Suggestions are real | `suggest.build` | built from `search_dishes` results for the user, so they inherit the open, diet and allergen filters |
 
 ## Genie: the agent
 
@@ -195,5 +220,14 @@ blocked every time.
   keep in sync, and the confirmation flow covers group orders unchanged. The cost: one host pays and
   receives, friends can't remove items themselves (the host edits the cart), and the host's diet applies
   to everyone, which is the safe default for one delivery to one household.
+* **Suggestions and next prompts without the LLM.** Rules and the catalogue give useful, always-true
+  ideas for zero tokens; an LLM could word them better but would spend the scarce free-tier quota on
+  every page load and every turn, and could suggest dishes that don't exist.
+* **Voice via server-side Whisper.** It adds an upload per utterance and uses Groq's audio quota, but it
+  works in every browser and handles Hinglish better than the browser recognisers. Speech output stays in
+  the browser (free, instant).
+* **Asset caching.** Pages reference `/static/<file>?v=<content hash>` and static files are sent with
+  `Cache-Control: no-cache` (ETag revalidation): a few 304s per load in exchange for never running a stale
+  `app.js` after a deploy.
 * **Groq free tier.** 8k tokens/min and about 100 requests/day per model shaped the design: compact
   schemas, trimmed results, model fallback, and rate-limit waits reported separately in the evals.

@@ -8,8 +8,9 @@ Three pieces in one FastAPI service:
    seeded from the provided dataset (ids `R001..R120`, `D0001..D3000` unchanged).
 2. **Twiggy MCP server**: remote, Streamable HTTP at **`/mcp`**, per-user bearer token, typed input
    and output schemas.
-3. **Genie**: Twiggy's own web agent with streaming chat, a visible tool-call trace, a live cart,
-   live order tracking and voice. It uses the same MCP tools.
+3. **Genie**: Twiggy's own web agent with streaming chat, a visible tool-call trace, a live cart
+   (several restaurants, one checkout), live order tracking with a cancel-before time, tap-to-order dish
+   cards, rolling suggestions, a Tab next-prompt and voice in any browser. It uses the same MCP tools.
 
 **Live:** `https://twiggy-genie-prz7.onrender.com` · MCP endpoint: `https://twiggy-genie-prz7.onrender.com/mcp` · API docs: `https://twiggy-genie-prz7.onrender.com/docs`
 
@@ -34,7 +35,7 @@ The first start creates the tables, loads the dataset and the demo users. Locall
 file (`twiggy.db`). Set `DATABASE_URL` to use Postgres (that's what the deployed app uses).
 
 ```bash
-pytest -q                                  # 53 tests: rules, guardrails, isolation, MCP over HTTP, agent policy, group orders
+pytest -q                                  # 69 tests: rules, guardrails, isolation, MCP over HTTP, agent policy, group orders, cancel window, suggestions, voice
 python scripts/mcp_smoke.py http://localhost:8000   # end-to-end with the official MCP client
 python -m evals.run_evals                  # M6 evals (intents 1-25; --all for 40)
 ```
@@ -130,7 +131,10 @@ Refusal codes: `DIET_VIOLATION`, `ALLERGEN_VIOLATION`, `RESTAURANT_CLOSED`, `INV
 `GET /api/restaurants/{id}/menu` · `GET /api/dishes` · `GET /api/cart` · `POST /api/cart/items` ·
 `PATCH /api/cart/items/{dish_id}` · `DELETE /api/cart` · `POST /api/orders/preview` ·
 `POST /api/orders` · `GET /api/orders` · `GET /api/orders/{id}` · `POST /api/orders/{id}/cancel` ·
-`GET /api/orders/{id}/events` (SSE) · `POST /api/chat` (SSE) · `POST /api/voice/transcribe` (raw audio) · `POST /api/chat/reset` · `GET /health`.
+`GET /api/orders/{id}/events` (SSE) · `POST /api/chat` (SSE) · `POST /api/chat/reset` ·
+`GET /api/suggestions` (prompt ideas, no LLM) · `POST /api/voice/transcribe` (raw audio → text) · `GET /health`.
+Orders (REST and MCP) carry `cancel_before`, `cancel_seconds_left` and `cancellation_policy`; previews carry
+`cancellation_policy`. These are added fields: the required tools and their parameters are unchanged.
 Group orders: `POST /api/groups` · `GET /api/groups/mine` · `POST /api/groups/mine/close` (host) ·
 `GET /api/groups/{code}` · `GET /api/groups/{code}/menu` · `POST /api/groups/{code}/items` (anyone with the
 link) · friend page at `/g/{code}`.
@@ -156,7 +160,7 @@ Interactive docs at `/docs`.
 | UX | Cancel-before time | ✅ Every order carries `cancel_before`, `cancel_seconds_left` and a `cancellation_policy` sentence ("You can cancel until 10:27:01 pm IST (60 seconds after ordering), when Chaat Hub 1 hands it to the rider."). The preview says how long the window is, Genie repeats the time after placing, and the tracking card counts down and removes the Cancel button when it closes. The dataset has no cancellation policy and the spec defines cancellation by status, so the deadline is the moment the simulator moves the order to OUT_FOR_DELIVERY: one formula for both, so the time shown always matches what `cancel_order` does. It is 3 × `SIM_STAGE_SECONDS` (60 s with the demo's 20 s stages; 15 min with `SIM_STAGE_SECONDS=300`) |
 | Bonus | Voice ordering (speech in and out) | ✅ 🎤 records in the page and transcribes on the server with Groq Whisper (`whisper-large-v3-turbo`, Hinglish-aware prompt), so it works in every browser including Brave and Firefox; stops by itself after a pause; silence and Whisper's known hallucinations are dropped. 🔈 reads replies aloud with the browser's speech synthesis (₹ read as rupees, markdown and emoji stripped, spoken in short chunks), and the setting is remembered |
 | Bonus | Hinglish | ✅ replies in Hinglish; Hinglish yes/no ("haan", "theek hai", "kar do") count for confirmation; "₹300 tak" caps |
-| Bonus | Time-of-day suggestions | ✅ IST meal period in the prompt and suggestion chips |
+| Bonus | Time-of-day suggestions | ✅ IST meal period in Genie's prompt; the rolling suggestions lead with breakfast, lunch, evening snack, dinner or late-night ideas built from dishes open near the user |
 | Bonus | Group orders: friends add items from a shared link | ✅ no account needed for friends; every dish checked against the host's diet and allergies (and the friend's own, optionally); only the host previews and places; started from the cart panel, by asking Genie, or with the `start_group_order` MCP tool |
 
 ## Group orders
@@ -315,7 +319,9 @@ app/
   agent/genie.py   agent loop + policy layer   agent/ambiguity.py  ask-vs-act
   agent/prompts.py system prompt               agent/compact.py    token-budget views
   groups.py        group orders (shared link → host's cart)
-web/               Genie UI and the group-order friend page (no build step)
+  suggest.py       rolling prompt suggestions from the catalogue (no LLM)
+web/               Genie UI and the group-order friend page (no build step; pages are served with
+                   content-hashed asset URLs, so a deploy is never hidden by a cached app.js)
 evals/run_evals.py M6 harness → evals/results/latest.{md,json}
 tests/             pytest suite (SQLite by default; TEST_DATABASE_URL for Postgres)
 scripts/mcp_smoke.py  official-MCP-client end-to-end check
