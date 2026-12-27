@@ -507,6 +507,13 @@ def _build_page(name: str) -> str:
     return _re.sub(r'((?:src|href)=")/static/([\w.-]+)"', stamp, html)
 
 
+@api.get("/favicon.ico", include_in_schema=False)
+def favicon():
+    """Browsers ask for /favicon.ico on every site; serve the Genie orb instead of a 404."""
+    return FileResponse(WEB / "favicon.ico", media_type="image/x-icon",
+                        headers={"Cache-Control": "public, max-age=604800"})
+
+
 @api.get("/", include_in_schema=False)
 def index():
     return _page("index.html")
