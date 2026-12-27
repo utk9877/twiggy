@@ -14,7 +14,8 @@ Three pieces in one FastAPI service:
 
 **Live:** `https://twiggy-genie-prz7.onrender.com` · MCP endpoint: `https://twiggy-genie-prz7.onrender.com/mcp` · API docs: `https://twiggy-genie-prz7.onrender.com/docs`
 
-> The free Render instance sleeps when idle; the first request can take ~30-50 s to wake it.
+> The free Render instance sleeps after 15 idle minutes; a scheduled GitHub Action (`.github/workflows/keep-awake.yml`)
+> pings `/health` every 10 minutes so it stays awake. If it ever does sleep, the first request takes ~30-50 s.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the diagram, data model and trade-offs.
 
@@ -220,7 +221,7 @@ What changed:
   per city into memory (search rebuilt ~500 ORM objects per call, slow on a 0.1-CPU instance); assets under
   `?v=<hash>` are `immutable` for a year; HTML pages are built once per process; fonts load without blocking.
 
-The biggest remaining cost is distance: the free Render service runs in Oregon, so every request from India
+Cold starts are avoided by the keep-awake workflow (see the note at the top). The biggest remaining cost is distance: the free Render service runs in Oregon, so every request from India
 pays ~0.3 s. A Singapore service would cut that to ~0.1 s (Render can't move an existing service; it needs a
 new one in that region).
 
