@@ -284,6 +284,7 @@ Primary model `openai/gpt-oss-120b`. LLM calls served: `openai/gpt-oss-20b` 63, 
 | Groq rejected tool calls with `max_price: null` | compacted schemas keep optional parameters nullable |
 | requests near Groq's 7-8k per-request token ceiling | smaller result views for the model, shorter agent tool descriptions, older tool output truncated |
 | eval script bug: the simulated user only answered replies containing "?" | it now always replies until an order is placed or 4 turns pass |
+| found by hand: a Jain user in Mumbai asked for "kuch meetha"; Mumbai has no desserts, so the search was empty and the model suggested gulab jamun, ras malai and chocolate cake from general knowledge, then couldn't order them | an empty search now returns facts (which cities have the dish, whether diet or allergens hid matches, which cuisines are open locally); the prompt forbids naming dishes no tool returned |
 
 ## AI usage log
 
