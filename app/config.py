@@ -31,7 +31,7 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_BASE_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 # Tried in order when the primary model is rate-limited (429).
-GROQ_FALLBACK_MODELS = [m.strip() for m in os.getenv("GROQ_FALLBACK_MODELS", "qwen/qwen3.8-27b").split(",") if m.strip()]
+GROQ_FALLBACK_MODELS = [m.strip() for m in os.getenv("GROQ_FALLBACK_MODELS", "qwen/qwen3.8-27b,openai/gpt-oss-20b").split(",") if m.strip()]
 # USD per 1M tokens, used for the cost column of the evals. Override for other models.
 LLM_PRICE_IN = _float("LLM_PRICE_IN_PER_M", 0.15)
 LLM_PRICE_OUT = _float("LLM_PRICE_OUT_PER_M", 0.60)

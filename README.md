@@ -11,7 +11,7 @@ Three pieces in one FastAPI service:
 3. **Genie**: Twiggy's own web agent with streaming chat, a visible tool-call trace, a live cart,
    live order tracking and voice. It uses the same MCP tools.
 
-**Live:** `<LIVE_URL>` · MCP endpoint: `<LIVE_URL>/mcp` · API docs: `<LIVE_URL>/docs`
+**Live:** `https://twiggy-genie-prz7.onrender.com` · MCP endpoint: `https://twiggy-genie-prz7.onrender.com/mcp` · API docs: `https://twiggy-genie-prz7.onrender.com/docs`
 
 > The free Render instance sleeps when idle; the first request can take ~30-50 s to wake it.
 
@@ -68,7 +68,7 @@ You can also sign up with your own profile (address, diet, allergens, default bu
 ## Getting a test token (for MCP)
 
 ```bash
-curl -s -X POST <LIVE_URL>/api/eval/token \
+curl -s -X POST https://twiggy-genie-prz7.onrender.com/api/eval/token \
   -H 'content-type: application/json' \
   -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
 # -> {"token":"twg_...","user_id":42}
@@ -81,7 +81,7 @@ token on the **Connect MCP** page of the web app.
 ### Connect a real MCP client
 
 **MCP Inspector:** `npx @modelcontextprotocol/inspector`, then Transport *Streamable HTTP*, URL
-`<LIVE_URL>/mcp`, and Authentication header `Authorization: Bearer <token>`.
+`https://twiggy-genie-prz7.onrender.com/mcp`, and Authentication header `Authorization: Bearer <token>`.
 
 **Claude Desktop / Cursor** (`claude_desktop_config.json` / `.cursor/mcp.json`):
 
@@ -90,13 +90,13 @@ token on the **Connect MCP** page of the web app.
   "mcpServers": {
     "twiggy": {
       "command": "npx",
-      "args": ["-y", "mcp-remote", "<LIVE_URL>/mcp", "--header", "Authorization:Bearer <token>"]
+      "args": ["-y", "mcp-remote", "https://twiggy-genie-prz7.onrender.com/mcp", "--header", "Authorization:Bearer <token>"]
     }
   }
 }
 ```
 
-Cursor also accepts a direct remote entry: `{"url": "<LIVE_URL>/mcp", "headers": {"Authorization": "Bearer <token>"}}`.
+Cursor also accepts a direct remote entry: `{"url": "https://twiggy-genie-prz7.onrender.com/mcp", "headers": {"Authorization": "Bearer <token>"}}`.
 
 Without a valid token, `/mcp` answers `401` with `WWW-Authenticate: Bearer`.
 

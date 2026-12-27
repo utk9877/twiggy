@@ -16,7 +16,7 @@ services:
       - key: GROQ_MODEL
         value: openai/gpt-oss-120b
       - key: GROQ_FALLBACK_MODELS
-        value: qwen/qwen3.8-27b
+        value: qwen/qwen3.8-27b,openai/gpt-oss-20b
       - key: SIM_STAGE_SECONDS
         value: "20"
 databases:

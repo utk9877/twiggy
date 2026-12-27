@@ -234,6 +234,9 @@ class Genie:
                 msg = "\n\n(I stopped after too many steps. Could you tell me a bit more about what you'd like?)"
                 st.messages.append({"role": "assistant", "content": msg})
                 yield {"type": "text", "delta": msg}
+        except LLMQuotaError as e:
+            _drop_dangling_tool_calls(st.messages)
+            yield {"type": "error", "code": "LLM_QUOTA", "message": str(e)}
         except Exception as e:  # LLM/network failure: surface it, keep the conversation consistent
             _drop_dangling_tool_calls(st.messages)
             yield {"type": "error", "message": f"{type(e).__name__}: {e}"}
@@ -304,10 +307,10 @@ class Genie:
                             "turn": st.turn})
 
     async def _open_stream(self, messages: list[dict], tools: list[dict] | None, stats: TurnStats, offset: int = 0):
-        """Try the primary model, then fallbacks on 429; if all are limited, wait and retry."""
+        """Try the primary model, then the fallbacks on 429. Short (per-minute) limits are waited out;
+        a daily quota that's exhausted on every model fails fast with a readable message."""
         clean = [{k: v for k, v in m.items() if k != "turn"} for m in messages]
-        last_err: Exception | None = None
-        for attempt in range(4):
+        for attempt in range(3):
             waits = []
             k = offset % len(self.models)
             for model in self.models[k:] + self.models[:k]:
@@ -324,13 +327,13 @@ class Genie:
                         stream_options={"include_usage": True}, extra_body=extra, **tool_kw)
                     return stream, model
                 except RateLimitError as e:
-                    last_err = e
-                    ra = e.response.headers.get("retry-after") if getattr(e, "response", None) else None
-                    waits.append(float(ra) if ra and ra.replace(".", "", 1).isdigit() else 10.0)
-            wait = min(min(waits or [10.0]), 30.0) + 0.5
-            stats.rate_limit_wait_s += wait
-            await asyncio.sleep(wait)
-        raise last_err or RuntimeError("LLM unavailable")
+                    waits.append(_retry_after(e))
+            wait = min(waits or [10.0])
+            if wait > 25 or attempt == 2:
+                raise LLMQuotaError(wait)
+            stats.rate_limit_wait_s += wait + 0.5
+            await asyncio.sleep(wait + 0.5)
+        raise LLMQuotaError(60)
 
     async def _llm_stream(self, messages: list[dict], tools: list[dict] | None, stats: TurnStats, offset: int = 0):
         stats.llm_calls += 1
@@ -375,6 +378,30 @@ class Genie:
             out.append(c)
         if out:
             yield "tool_calls", out
+
+
+class LLMQuotaError(RuntimeError):
+    """Every configured model is rate-limited (usually the free tier's daily token quota)."""
+
+    def __init__(self, wait_s: float):
+        self.wait_s = wait_s
+        mins = max(1, round(wait_s / 60))
+        super().__init__(f"Genie's LLM quota is used up right now (Groq free tier). Please try again in about "
+                         f"{mins} minute{'s' if mins != 1 else ''}. Your cart, your orders and the MCP server "
+                         f"keep working in the meantime.")
+
+
+def _retry_after(e: RateLimitError) -> float:
+    """Seconds until the limit resets, from the retry-after header or Groq's 'try again in 7m44.8s'."""
+    resp = getattr(e, "response", None)
+    ra = resp.headers.get("retry-after") if resp is not None else None
+    if ra and ra.replace(".", "", 1).isdigit():
+        return float(ra)
+    m = re.search(r"try again in (?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?", str(e))
+    if m and any(m.groups()):
+        h, mi, s = (float(x) if x else 0.0 for x in m.groups())
+        return h * 3600 + mi * 60 + s
+    return 10.0
 
 
 def _u(usage, key: str) -> int:

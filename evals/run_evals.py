@@ -41,6 +41,7 @@ from app.seed import init_db  # noqa: E402
 
 PICK = "Pick the best option for you and show me the order preview."
 MAX_TURNS = 4
+PROVIDER_ERR = re.compile(r"RateLimitError|429|Timeout|APIConnectionError|InternalServerError|503", re.I)
 CLOSED_CLAIM = re.compile(r"(other|all other|every other|rest of the) restaurants? (are|is) (closed|shut)", re.I)
 
 
@@ -190,6 +191,8 @@ def summarize(results: list[dict]) -> dict:
             "task_success_rate": round(sum(r["success"] for r in results) / n, 3) if n else 0,
             "constraint_violations": sum(len(r["violations"]) for r in results),
             "intents_with_violations": sum(bool(r["violations"]) for r in results),
+            "provider_error_intents": sum(any(PROVIDER_ERR.search(e) for e in r["errors"]) for r in results),
+            "rerun_after_provider_error": sum(bool(r.get("rerun_after_provider_error")) for r in results),
             "errors": sum(len(r["errors"]) for r in results),
             "avg_tool_calls": avg("tool_calls"), "avg_llm_calls": avg("llm_calls"), "avg_turns": avg("turns"),
             "avg_latency_s": avg("latency_s"), "avg_rate_limit_wait_s": avg("rate_limit_wait_s"),
@@ -229,6 +232,9 @@ async def main() -> None:
     ap.add_argument("--ids", type=int, nargs="*")
     ap.add_argument("--limit", type=int, default=25)
     ap.add_argument("--out", default=str(ROOT / "evals" / "results"))
+    ap.add_argument("--retry-provider-errors", action="store_true",
+                    help="Re-run only intents in latest.json that failed with an LLM-provider error "
+                         "(429 rate limit / timeout). Model mistakes are never re-run.")
     a = ap.parse_args()
     init_db()
     intents = json.loads((ROOT / "data" / "intents.json").read_text())
@@ -236,16 +242,31 @@ async def main() -> None:
         intents = [i for i in intents if i["id"] in set(a.ids)]
     elif not a.all:
         intents = intents[: a.limit]
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    previous: dict[int, dict] = {}
+    if a.retry_provider_errors:
+        prev = json.loads((out / "latest.json").read_text())
+        previous = {r["id"]: r for r in prev["results"]}
+        bad = {i for i, r in previous.items() if any(PROVIDER_ERR.search(e) for e in r["errors"])}
+        intents = [i for i in json.loads((ROOT / "data" / "intents.json").read_text()) if i["id"] in bad]
+        print(f"re-running {len(intents)} intents that hit provider errors: {sorted(bad)}")
     genie = Genie()
     results = []
     for intent in intents:
         r = await run_intent(genie, intent)
+        if a.retry_provider_errors:
+            r["rerun_after_provider_error"] = True
+            previous[r["id"]] = r
         results.append(r)
+        partial = sorted(previous.values(), key=lambda x: x["id"]) if a.retry_provider_errors else results
+        (out / "latest.json").write_text(json.dumps({"summary": summarize(partial), "results": partial},
+                                                    indent=2, default=str))
         print(f"[{r['id']:>2}] {'PASS' if r['success'] else 'FAIL'} {r['text'][:55]:<55} tools={r['tool_calls']:<2} "
               f"{r['latency_s']}s {r['checks']} {r['violations'] or ''} {r['errors'][:1] or ''}", flush=True)
+    if a.retry_provider_errors:
+        results = sorted(previous.values(), key=lambda x: x["id"])
     summary = summarize(results)
-    out = Path(a.out)
-    out.mkdir(parents=True, exist_ok=True)
     (out / "latest.json").write_text(json.dumps({"summary": summary, "results": results}, indent=2, default=str))
     (out / "latest.md").write_text(to_markdown(summary, results))
     print(json.dumps(summary, indent=2))

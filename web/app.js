@@ -54,7 +54,7 @@ async function api(path, opts = {}) {
 // ------------------------------------------------------------------ views
 function show(view) {
   $$(".view").forEach((v) => (v.hidden = v.id !== view));
-  $$("#nav .link[data-view]").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
+  $$("#nav .navlink[data-view]").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
   if (view === "orders") loadOrders();
   if (view === "profile") fillProfile();
   if (view === "mcp") fillMcp();
@@ -62,7 +62,7 @@ function show(view) {
 
 function renderAllergenPicks() {
   $$(".allergen-picks").forEach((box) => {
-    box.innerHTML = '<span class="muted small" style="width:100%">Allergies:</span>' + ALLERGENS.map((a) =>
+    box.innerHTML = '<span class="cap">Allergies</span>' + ALLERGENS.map((a) =>
       `<label><input type="checkbox" name="allergens" value="${a}"> ${a.replace("_", " ")}</label>`).join("");
   });
 }
@@ -119,13 +119,16 @@ $("#signup-form").onsubmit = async (e) => {
   } catch (err) { $("#auth-error").textContent = err.message; }
 };
 $("#logout").onclick = logout;
-$$("#nav .link[data-view]").forEach((b) => b.onclick = () => show(b.dataset.view));
+$$("#nav .navlink[data-view]").forEach((b) => b.onclick = () => show(b.dataset.view));
 
 // ------------------------------------------------------------------ profile
 function renderProfileMini() {
   const p = state.profile;
-  $("#profile-mini").innerHTML = `<b>${esc(p.name || p.email)}</b><br>${esc(p.diet)} · allergies: ${esc(p.allergens.join(", ") || "none")}<br>
-    ${esc(p.city)} · ${esc(p.address)}<br>budget: ${p.budget ? "₹" + p.budget : "not set"} · 2nd confirmation above ₹${p.high_value_threshold}`;
+  const diet = { veg: "Vegetarian", jain: "Jain", eggetarian: "Eggetarian", nonveg: "Non-veg" }[p.diet] || p.diet;
+  $("#profile-mini").innerHTML = `<div class="eyebrow">Ordering for</div><div class="profile-name">${esc(p.name || p.email)}</div>
+    <dl class="kv"><dt>Diet</dt><dd>${esc(diet)}</dd><dt>Allergies</dt><dd>${esc(p.allergens.join(", ").replaceAll("_", " ") || "none")}</dd>
+    <dt>Deliver to</dt><dd>${esc(p.address)}${p.address.toLowerCase().includes(p.city.toLowerCase()) ? "" : ", " + esc(p.city)}</dd><dt>Budget</dt><dd>${p.budget ? "₹" + p.budget : "not set"}</dd>
+    <dt>Asks twice</dt><dd>above ₹${p.high_value_threshold}${p.budget ? " or ₹" + p.budget : ""}</dd></dl>`;
 }
 function fillProfile() {
   const f = $("#profile-form"), p = state.profile;
@@ -159,15 +162,15 @@ $("#mint").onclick = async () => {
 async function refreshCart() { try { renderCart(await api("/api/cart")); } catch {} }
 function renderCart(cart) {
   const el = $("#cart");
-  if (!cart || !cart.items.length) { el.innerHTML = '<p class="muted small">Empty. Ask Genie for something tasty.</p>'; return; }
-  el.innerHTML = `<div class="muted small">${esc(cart.restaurant_name)} · ETA ${cart.eta_minutes} min</div>` +
-    cart.items.map((i) => `<div class="cart-line"><div><span class="tag ${i.veg_type}">${i.veg_type}</span> ${esc(i.name)}
-      <div class="muted small">₹${i.unit_price} · spice ${"🌶".repeat(i.spice_level)}</div></div>
+  if (!cart || !cart.items.length) { el.innerHTML = '<p class="muted small" style="margin:0">Empty. Ask Genie for something tasty.</p>'; return; }
+  el.innerHTML = `<div class="cart-rest">${esc(cart.restaurant_name)}</div><div class="muted small">ETA ${cart.eta_minutes} min</div>` +
+    cart.items.map((i) => `<div class="cart-line"><div><span class="tag ${i.veg_type}">${i.veg_type}</span>${esc(i.name)}
+      <div class="muted small">₹${i.unit_price} · spice ${i.spice_level}/5</div></div>
       <div class="qty"><button data-d="${i.dish_id}" data-q="${i.quantity - 1}">−</button>${i.quantity}
       <button data-d="${i.dish_id}" data-q="${i.quantity + 1}">+</button></div></div>`).join("") +
     `<div class="totals"><span>Total</span><span>₹${cart.total}</span></div>` +
     cart.warnings.map((w) => `<div class="warn">⚠ ${esc(w)}</div>`).join("") +
-    `<div class="small muted" style="margin-top:8px">Ask Genie to “place the order” to get a preview.</div>`;
+    `<div class="small muted" style="margin-top:10px">Ask Genie to “place the order” to get a preview.</div>`;
   $$(".qty button", el).forEach((b) => b.onclick = async () => {
     try { const r = await api(`/api/cart/items/${b.dataset.d}`, { method: "PATCH", body: { quantity: Number(b.dataset.q) } }); renderCart(r.cart); }
     catch (e) { alert(e.message); }
@@ -195,11 +198,11 @@ function track(orderId) {
 }
 function renderTracking(o) {
   const idx = STEPS.indexOf(o.status);
-  $("#tracking").innerHTML = `<div><b>${esc(o.order_id)}</b> · ${esc(o.restaurant_name)} · ₹${o.total}</div>
+  $("#tracking").innerHTML = `<div class="cart-rest">${esc(o.restaurant_name)}</div><div class="mono small">${esc(o.order_id)} · ₹${o.total}</div>
     <div class="muted small">ETA ${o.eta_minutes} min · to ${esc(o.deliver_to)}</div>` +
     (o.status === "CANCELLED" ? '<p><span class="status CANCELLED">CANCELLED</span></p>' :
     `<ul class="steps">${STEPS.map((s, i) => `<li class="${i < idx ? "done" : i === idx ? "now" : ""}">${s.replaceAll("_", " ").toLowerCase()}</li>`).join("")}</ul>`) +
-    (o.can_cancel ? `<button class="ghost small" id="cancel-live">Cancel order</button>` : "");
+    (o.can_cancel ? `<button class="btn btn-ghost btn-sm" id="cancel-live" style="margin-top:10px">Cancel order</button>` : "");
   const c = $("#cancel-live");
   if (c) c.onclick = () => send(`cancel my order ${o.order_id}`);
 }
@@ -207,8 +210,8 @@ function renderTracking(o) {
 // ------------------------------------------------------------------ orders page
 async function loadOrders() {
   const r = await api("/api/orders");
-  $("#orders-list").innerHTML = r.orders.length ? r.orders.map((o) => `<div class="order-row"><span class="status ${o.status}">${o.status}</span>
-    <b>${esc(o.order_id)}</b> · ${esc(o.restaurant_name)} · ₹${o.total}
+  $("#orders-list").innerHTML = r.orders.length ? r.orders.map((o) => `<div class="order-row"><span class="status ${o.status}">${o.status.replaceAll("_", " ")}</span>
+    <b>${esc(o.restaurant_name)}</b> · ₹${o.total} <span class="mono muted">${esc(o.order_id)}</span>
     <div class="muted small">${o.items.map((i) => `${i.quantity} × ${esc(i.name)}`).join(", ")} · ${new Date(o.placed_at).toLocaleString()}</div></div>`).join("")
     : '<p class="muted">No orders yet.</p>';
 }
@@ -218,18 +221,18 @@ function renderSuggestions() {
   const h = new Date().getHours();
   const meal = h < 11 ? "a quick breakfast" : h < 16 ? "a light lunch" : h < 19 ? "an evening snack" : "dinner";
   const s = [`suggest ${meal}`, "something spicy under ₹300 that arrives in 30 minutes", "a dessert under 150", "kuch meetha bhejo", "track my order"];
-  $("#suggestions").innerHTML = s.map((x) => `<button class="chip small">${esc(x)}</button>`).join("");
+  $("#suggestions").innerHTML = s.map((x) => `<button class="chip">${esc(x)}</button>`).join("");
   $$("#suggestions .chip").forEach((b) => b.onclick = () => send(b.textContent));
 }
 function addMsg(role, html) {
   const m = document.createElement("div");
   m.className = `msg ${role}`;
-  m.innerHTML = `${role === "bot" ? '<div class="trace"></div>' : ""}<div class="bubble">${html}</div>`;
+  m.innerHTML = `${role === "bot" ? '<div class="eyebrow">Genie</div><div class="trace"></div>' : ""}<div class="bubble">${html}</div>`;
   $("#messages").appendChild(m);
   scroll();
   return m;
 }
-function systemNote(html) { addMsg("bot", `<span class="small">${html}</span>`); }
+function systemNote(html) { const m = addMsg("note", html); return m; }
 const scroll = () => { const el = $("#messages"); el.scrollTop = el.scrollHeight; };
 
 function toolLabel(name, args) {
@@ -244,7 +247,7 @@ async function send(text) {
   addMsg("user", esc(text));
   const bot = addMsg("bot", '<span class="typing"></span>');
   const bubble = $(".bubble", bot), trace = $(".trace", bot);
-  let full = "";
+  let full = "", errorText = "";
   const calls = {};
   try {
     const res = await fetch("/api/chat", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${state.token}` },
@@ -279,19 +282,24 @@ async function send(text) {
         else if (d.type === "order") { track(d.order.order_id); loadOrdersQuiet(); }
         else if (d.type === "policy") {
           const det = document.createElement("details");
-          det.className = "tool pending";
+          det.className = "tool pending policy";
           det.innerHTML = `<summary><span class="badge">policy</span><code>ambiguous request (${esc(d.reason)}): asking one question, tools off</code></summary>`;
           trace.appendChild(det);
         }
-        else if (d.type === "error") { full += `\n\n⚠️ ${d.message}`; }
+        else if (d.type === "error") { errorText = d.message; }
         else if (d.type === "done") {
           $("#turn-stats").textContent = `${d.tool_calls} tool calls · ${(d.latency_ms / 1000).toFixed(1)}s · ${d.prompt_tokens + d.completion_tokens} tokens · $${d.cost_usd.toFixed(4)}`;
         }
         scroll();
       }
     }
-  } catch (e) { full += `\n\n⚠️ ${e.message}`; }
-  bubble.innerHTML = md(full || "(no reply)");
+  } catch (e) { errorText = e.message; }
+  bubble.innerHTML = md(full) || (errorText ? "" : "(no reply)");
+  if (errorText) {
+    const n = systemNote(esc(errorText));
+    n.classList.add("error-msg");
+    if (!full) bot.remove();
+  }
   if (state.speak && full && "speechSynthesis" in window) {
     const u = new SpeechSynthesisUtterance(full.replace(/[*`#]/g, "")); u.lang = "en-IN"; speechSynthesis.speak(u);
   }
@@ -302,11 +310,12 @@ const loadOrdersQuiet = () => loadOrders().catch(() => {});
 function showPreview(bot, p) {
   const c = document.createElement("div");
   c.className = "preview-card";
-  c.innerHTML = `<b>Order preview</b> · ${esc(p.cart.restaurant_name)}<br>` +
-    p.cart.items.map((i) => `${i.quantity} × ${esc(i.name)} — ₹${i.line_total}`).join("<br>") +
-    `<br><b>Total ₹${p.cart.total}</b> · ETA ${p.cart.eta_minutes} min · to ${esc(p.deliver_to)}` +
-    (p.requires_extra_confirmation ? `<div class="warn">⚠ ${esc(p.extra_confirmation_reasons.join("; "))}: needs two confirmations.</div>` : "") +
-    `<div class="actions"><button class="primary small yes">Yes, place it</button><button class="ghost small no">No</button></div>`;
+  c.innerHTML = `<div class="eyebrow">Order preview · ${esc(p.cart.restaurant_name)}</div>` +
+    p.cart.items.map((i) => `<div class="line"><span>${i.quantity} × ${esc(i.name)}</span><span>₹${i.line_total}</span></div>`).join("") +
+    `<div class="total"><span>Total</span><span>₹${p.cart.total}</span></div>` +
+    `<div class="meta">ETA ${p.cart.eta_minutes} min · deliver to ${esc(p.deliver_to)}</div>` +
+    (p.requires_extra_confirmation ? `<div class="warn">${esc(p.extra_confirmation_reasons.join("; "))}: Genie will ask you twice.</div>` : "") +
+    `<div class="actions"><button class="btn btn-primary btn-sm yes">Yes, place it</button><button class="btn btn-ghost btn-sm no">No</button></div>`;
   bot.appendChild(c);
   $(".yes", c).onclick = () => send("yes");
   $(".no", c).onclick = () => send("no, don't place it");
@@ -330,6 +339,6 @@ $("#mic").onclick = () => {
   r.onend = () => $("#mic").classList.remove("on");
   r.start();
 };
-$("#speak").onclick = () => { state.speak = !state.speak; $("#speak").classList.toggle("on", state.speak); $("#speak").textContent = state.speak ? "🔊" : "🔈"; if (!state.speak) speechSynthesis.cancel(); };
+$("#speak").onclick = () => { state.speak = !state.speak; $("#speak").classList.toggle("on", state.speak); if (!state.speak && "speechSynthesis" in window) speechSynthesis.cancel(); };
 
 boot();
