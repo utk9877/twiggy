@@ -1,0 +1,335 @@
+// Twiggy Genie web client: vanilla JS, no build step.
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const ALLERGENS = ["dairy", "gluten", "soy", "peanut", "tree_nut", "egg", "shellfish"];
+const STEPS = ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"];
+const state = { token: localStorage.getItem("twg_token"), profile: null, conv: "c" + Date.now(), busy: false,
+                speak: false, tracking: null };
+
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+function md(text) {
+  // tiny, safe markdown: escape first, then **bold**, *em*, `code`, lists, paragraphs
+  const lines = esc(text).split("\n");
+  let html = "", list = null, table = null;
+  const inline = (s) => s.replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/`([^`]+)`/g, "<code>$1</code>");
+  const flushTable = () => {
+    if (!table) return;
+    const rows = table.filter((r) => !/^\|?\s*:?-{2,}/.test(r.replace(/\s/g, "").replace(/^\|/, "")));
+    const cells = (r) => r.replace(/^\s*\|/, "").replace(/\|\s*$/, "").split("|").map((c) => inline(c.trim()));
+    html += '<table class="md-table">' + rows.map((r, i) => "<tr>" + cells(r).map((c) => i ? `<td>${c}</td>` : `<th>${c}</th>`).join("") + "</tr>").join("") + "</table>";
+    table = null;
+  };
+  for (const raw of lines) {
+    if (/^\s*\|.*\|\s*$/.test(raw)) { if (list) { html += `</${list}>`; list = null; } (table ||= []).push(raw); continue; }
+    flushTable();
+    const line = raw.replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/(^|[^*])\*([^*]+)\*/g, "$1<em>$2</em>");
+    const ul = line.match(/^\s*[-•*]\s+(.*)/), ol = line.match(/^\s*\d+[.)]\s+(.*)/);
+    if (ul || ol) {
+      const tag = ul ? "ul" : "ol";
+      if (list !== tag) { if (list) html += `</${list}>`; html += `<${tag}>`; list = tag; }
+      html += `<li>${(ul || ol)[1]}</li>`;
+    } else {
+      if (list) { html += `</${list}>`; list = null; }
+      if (line.trim()) html += `<p>${line}</p>`;
+    }
+  }
+  flushTable();
+  if (list) html += `</${list}>`;
+  return html;
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    ...opts,
+    headers: { "content-type": "application/json", ...(state.token ? { authorization: `Bearer ${state.token}` } : {}), ...(opts.headers || {}) },
+    body: opts.body && typeof opts.body !== "string" ? JSON.stringify(opts.body) : opts.body,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && state.token) { logout(); throw new Error("Session expired"); }
+  if (!res.ok) throw new Error(data.message || (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail)) || res.statusText);
+  return data;
+}
+
+// ------------------------------------------------------------------ views
+function show(view) {
+  $$(".view").forEach((v) => (v.hidden = v.id !== view));
+  $$("#nav .link[data-view]").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
+  if (view === "orders") loadOrders();
+  if (view === "profile") fillProfile();
+  if (view === "mcp") fillMcp();
+}
+
+function renderAllergenPicks() {
+  $$(".allergen-picks").forEach((box) => {
+    box.innerHTML = '<span class="muted small" style="width:100%">Allergies:</span>' + ALLERGENS.map((a) =>
+      `<label><input type="checkbox" name="allergens" value="${a}"> ${a.replace("_", " ")}</label>`).join("");
+  });
+}
+
+async function boot() {
+  renderAllergenPicks();
+  $("#mcp-url").textContent = location.origin + "/mcp";
+  $$(".mcp-url-inline").forEach((e) => (e.textContent = location.origin + "/mcp"));
+  if (!state.token) return show("auth");
+  try {
+    state.profile = await api("/api/me");
+    $("#nav").hidden = false;
+    $("#who").textContent = state.profile.name || state.profile.email;
+    renderProfileMini();
+    show("chat");
+    refreshCart();
+    renderSuggestions();
+    resumeTracking();
+  } catch { show("auth"); }
+}
+
+function logout() {
+  if (state.token) fetch("/api/auth/logout", { method: "POST", headers: { authorization: `Bearer ${state.token}` } });
+  localStorage.removeItem("twg_token");
+  state.token = null; state.profile = null;
+  $("#nav").hidden = true;
+  show("auth");
+}
+
+// ------------------------------------------------------------------ auth
+$$(".tab").forEach((t) => t.onclick = () => {
+  $$(".tab").forEach((x) => x.classList.toggle("active", x === t));
+  $("#login-form").hidden = t.dataset.tab !== "login";
+  $("#signup-form").hidden = t.dataset.tab !== "signup";
+});
+async function doLogin(email, password) {
+  $("#auth-error").textContent = "";
+  try {
+    const r = await api("/api/auth/login", { method: "POST", body: { email, password } });
+    state.token = r.token; localStorage.setItem("twg_token", r.token); boot();
+  } catch (e) { $("#auth-error").textContent = e.message; }
+}
+$("#login-form").onsubmit = (e) => { e.preventDefault(); const f = new FormData(e.target); doLogin(f.get("email"), f.get("password")); };
+$$(".demo-login").forEach((b) => b.onclick = () => doLogin(b.dataset.email, "twiggy123"));
+$("#signup-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  const body = { name: f.get("name"), email: f.get("email"), password: f.get("password"), diet: f.get("diet"),
+    city: f.get("city"), address: f.get("address") || null, allergens: f.getAll("allergens"),
+    budget: f.get("budget") ? Number(f.get("budget")) : null };
+  try {
+    const r = await api("/api/auth/signup", { method: "POST", body });
+    state.token = r.token; localStorage.setItem("twg_token", r.token); boot();
+  } catch (err) { $("#auth-error").textContent = err.message; }
+};
+$("#logout").onclick = logout;
+$$("#nav .link[data-view]").forEach((b) => b.onclick = () => show(b.dataset.view));
+
+// ------------------------------------------------------------------ profile
+function renderProfileMini() {
+  const p = state.profile;
+  $("#profile-mini").innerHTML = `<b>${esc(p.name || p.email)}</b><br>${esc(p.diet)} · allergies: ${esc(p.allergens.join(", ") || "none")}<br>
+    ${esc(p.city)} · ${esc(p.address)}<br>budget: ${p.budget ? "₹" + p.budget : "not set"} · 2nd confirmation above ₹${p.high_value_threshold}`;
+}
+function fillProfile() {
+  const f = $("#profile-form"), p = state.profile;
+  f.name.value = p.name || ""; f.diet.value = p.diet; f.city.value = p.city; f.address.value = p.address || "";
+  f.budget.value = p.budget ?? "";
+  $$('input[name="allergens"]', f).forEach((c) => (c.checked = p.allergens.includes(c.value)));
+}
+$("#profile-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  state.profile = await api("/api/me", { method: "PUT", body: { name: f.get("name"), diet: f.get("diet"), city: f.get("city"),
+    address: f.get("address"), allergens: f.getAll("allergens"), budget: f.get("budget") ? Number(f.get("budget")) : null } });
+  renderProfileMini();
+  $("#profile-saved").textContent = "Saved ✓";
+  setTimeout(() => ($("#profile-saved").textContent = ""), 2000);
+};
+
+// ------------------------------------------------------------------ MCP page
+function fillMcp(token) {
+  const t = token || "<YOUR_TOKEN>";
+  $("#mcp-config").textContent = JSON.stringify({ mcpServers: { twiggy: { command: "npx", args: ["-y", "mcp-remote",
+    location.origin + "/mcp", "--header", "Authorization:Bearer " + t] } } }, null, 2) +
+    "\n\n# Or, in clients with native remote MCP support:\n# URL: " + location.origin + "/mcp\n# Header: Authorization: Bearer " + t;
+}
+$("#mint").onclick = async () => {
+  const r = await api("/api/auth/mcp-token", { method: "POST" });
+  $("#mcp-token").hidden = false; $("#mcp-token").textContent = r.token; fillMcp(r.token);
+};
+
+// ------------------------------------------------------------------ cart panel
+async function refreshCart() { try { renderCart(await api("/api/cart")); } catch {} }
+function renderCart(cart) {
+  const el = $("#cart");
+  if (!cart || !cart.items.length) { el.innerHTML = '<p class="muted small">Empty. Ask Genie for something tasty.</p>'; return; }
+  el.innerHTML = `<div class="muted small">${esc(cart.restaurant_name)} · ETA ${cart.eta_minutes} min</div>` +
+    cart.items.map((i) => `<div class="cart-line"><div><span class="tag ${i.veg_type}">${i.veg_type}</span> ${esc(i.name)}
+      <div class="muted small">₹${i.unit_price} · spice ${"🌶".repeat(i.spice_level)}</div></div>
+      <div class="qty"><button data-d="${i.dish_id}" data-q="${i.quantity - 1}">−</button>${i.quantity}
+      <button data-d="${i.dish_id}" data-q="${i.quantity + 1}">+</button></div></div>`).join("") +
+    `<div class="totals"><span>Total</span><span>₹${cart.total}</span></div>` +
+    cart.warnings.map((w) => `<div class="warn">⚠ ${esc(w)}</div>`).join("") +
+    `<div class="small muted" style="margin-top:8px">Ask Genie to “place the order” to get a preview.</div>`;
+  $$(".qty button", el).forEach((b) => b.onclick = async () => {
+    try { const r = await api(`/api/cart/items/${b.dataset.d}`, { method: "PATCH", body: { quantity: Number(b.dataset.q) } }); renderCart(r.cart); }
+    catch (e) { alert(e.message); }
+  });
+}
+
+// ------------------------------------------------------------------ tracking (SSE, G3)
+function resumeTracking() {
+  api("/api/orders").then((r) => { const live = r.orders.find((o) => !["DELIVERED", "CANCELLED"].includes(o.status)); if (live) track(live.order_id); }).catch(() => {});
+}
+function track(orderId) {
+  if (state.tracking) state.tracking.close();
+  $("#tracking-card").hidden = false;
+  const es = new EventSource(`/api/orders/${orderId}/events?token=${encodeURIComponent(state.token)}`);
+  state.tracking = es;
+  let last = null;
+  es.addEventListener("status", (ev) => {
+    const o = JSON.parse(ev.data);
+    renderTracking(o);
+    if (last && last !== o.status) systemNote(`📦 Order ${o.order_id} is now <b>${o.status.replaceAll("_", " ").toLowerCase()}</b>.`);
+    last = o.status;
+    if (["DELIVERED", "CANCELLED"].includes(o.status)) es.close();
+  });
+  es.onerror = () => { es.close(); setTimeout(() => track(orderId), 4000); };
+}
+function renderTracking(o) {
+  const idx = STEPS.indexOf(o.status);
+  $("#tracking").innerHTML = `<div><b>${esc(o.order_id)}</b> · ${esc(o.restaurant_name)} · ₹${o.total}</div>
+    <div class="muted small">ETA ${o.eta_minutes} min · to ${esc(o.deliver_to)}</div>` +
+    (o.status === "CANCELLED" ? '<p><span class="status CANCELLED">CANCELLED</span></p>' :
+    `<ul class="steps">${STEPS.map((s, i) => `<li class="${i < idx ? "done" : i === idx ? "now" : ""}">${s.replaceAll("_", " ").toLowerCase()}</li>`).join("")}</ul>`) +
+    (o.can_cancel ? `<button class="ghost small" id="cancel-live">Cancel order</button>` : "");
+  const c = $("#cancel-live");
+  if (c) c.onclick = () => send(`cancel my order ${o.order_id}`);
+}
+
+// ------------------------------------------------------------------ orders page
+async function loadOrders() {
+  const r = await api("/api/orders");
+  $("#orders-list").innerHTML = r.orders.length ? r.orders.map((o) => `<div class="order-row"><span class="status ${o.status}">${o.status}</span>
+    <b>${esc(o.order_id)}</b> · ${esc(o.restaurant_name)} · ₹${o.total}
+    <div class="muted small">${o.items.map((i) => `${i.quantity} × ${esc(i.name)}`).join(", ")} · ${new Date(o.placed_at).toLocaleString()}</div></div>`).join("")
+    : '<p class="muted">No orders yet.</p>';
+}
+
+// ------------------------------------------------------------------ chat
+function renderSuggestions() {
+  const h = new Date().getHours();
+  const meal = h < 11 ? "a quick breakfast" : h < 16 ? "a light lunch" : h < 19 ? "an evening snack" : "dinner";
+  const s = [`suggest ${meal}`, "something spicy under ₹300 that arrives in 30 minutes", "a dessert under 150", "kuch meetha bhejo", "track my order"];
+  $("#suggestions").innerHTML = s.map((x) => `<button class="chip small">${esc(x)}</button>`).join("");
+  $$("#suggestions .chip").forEach((b) => b.onclick = () => send(b.textContent));
+}
+function addMsg(role, html) {
+  const m = document.createElement("div");
+  m.className = `msg ${role}`;
+  m.innerHTML = `${role === "bot" ? '<div class="trace"></div>' : ""}<div class="bubble">${html}</div>`;
+  $("#messages").appendChild(m);
+  scroll();
+  return m;
+}
+function systemNote(html) { addMsg("bot", `<span class="small">${html}</span>`); }
+const scroll = () => { const el = $("#messages"); el.scrollTop = el.scrollHeight; };
+
+function toolLabel(name, args) {
+  const a = args || {};
+  const bits = Object.entries(a).filter(([, v]) => v !== false && v !== null && v !== "").map(([k, v]) => `${k}=${typeof v === "string" ? v : JSON.stringify(v)}`);
+  return `${name}(${bits.join(", ").slice(0, 90)})`;
+}
+
+async function send(text) {
+  if (state.busy || !text.trim()) return;
+  state.busy = true; $("#send").disabled = true;
+  addMsg("user", esc(text));
+  const bot = addMsg("bot", '<span class="typing"></span>');
+  const bubble = $(".bubble", bot), trace = $(".trace", bot);
+  let full = "";
+  const calls = {};
+  try {
+    const res = await fetch("/api/chat", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${state.token}` },
+      body: JSON.stringify({ message: text, conversation_id: state.conv }) });
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || res.statusText);
+    const reader = res.body.getReader(); const dec = new TextDecoder(); let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n\n")) >= 0) {
+        const raw = buf.slice(0, i); buf = buf.slice(i + 2);
+        const ev = Object.fromEntries(raw.split("\n").map((l) => [l.slice(0, l.indexOf(":")), l.slice(l.indexOf(":") + 1).trim()]));
+        if (!ev.data) continue;
+        const d = JSON.parse(ev.data);
+        if (d.type === "text") { full += d.delta; bubble.innerHTML = md(full) + '<span class="typing"></span>'; }
+        else if (d.type === "tool_call") {
+          const det = document.createElement("details");
+          det.className = "tool pending";
+          det.innerHTML = `<summary><span class="badge">…</span><code>${esc(toolLabel(d.name, d.args))}</code></summary><pre></pre>`;
+          trace.appendChild(det); calls[d.id] = det;
+        } else if (d.type === "tool_result") {
+          const det = calls[d.id];
+          if (det) {
+            det.className = `tool ${d.ok ? "ok" : "err"}`;
+            $(".badge", det).textContent = d.ok ? "ok" : (d.blocked_by === "genie_policy" ? "blocked by policy" : "refused");
+            $("pre", det).textContent = d.ok ? JSON.stringify(d.result, null, 2) : d.error;
+          }
+        } else if (d.type === "cart") renderCart(d.cart);
+        else if (d.type === "preview") showPreview(bot, d.preview);
+        else if (d.type === "order") { track(d.order.order_id); loadOrdersQuiet(); }
+        else if (d.type === "policy") {
+          const det = document.createElement("details");
+          det.className = "tool pending";
+          det.innerHTML = `<summary><span class="badge">policy</span><code>ambiguous request (${esc(d.reason)}): asking one question, tools off</code></summary>`;
+          trace.appendChild(det);
+        }
+        else if (d.type === "error") { full += `\n\n⚠️ ${d.message}`; }
+        else if (d.type === "done") {
+          $("#turn-stats").textContent = `${d.tool_calls} tool calls · ${(d.latency_ms / 1000).toFixed(1)}s · ${d.prompt_tokens + d.completion_tokens} tokens · $${d.cost_usd.toFixed(4)}`;
+        }
+        scroll();
+      }
+    }
+  } catch (e) { full += `\n\n⚠️ ${e.message}`; }
+  bubble.innerHTML = md(full || "(no reply)");
+  if (state.speak && full && "speechSynthesis" in window) {
+    const u = new SpeechSynthesisUtterance(full.replace(/[*`#]/g, "")); u.lang = "en-IN"; speechSynthesis.speak(u);
+  }
+  state.busy = false; $("#send").disabled = false; $("#chat-input").focus();
+}
+const loadOrdersQuiet = () => loadOrders().catch(() => {});
+
+function showPreview(bot, p) {
+  const c = document.createElement("div");
+  c.className = "preview-card";
+  c.innerHTML = `<b>Order preview</b> · ${esc(p.cart.restaurant_name)}<br>` +
+    p.cart.items.map((i) => `${i.quantity} × ${esc(i.name)} — ₹${i.line_total}`).join("<br>") +
+    `<br><b>Total ₹${p.cart.total}</b> · ETA ${p.cart.eta_minutes} min · to ${esc(p.deliver_to)}` +
+    (p.requires_extra_confirmation ? `<div class="warn">⚠ ${esc(p.extra_confirmation_reasons.join("; "))}: needs two confirmations.</div>` : "") +
+    `<div class="actions"><button class="primary small yes">Yes, place it</button><button class="ghost small no">No</button></div>`;
+  bot.appendChild(c);
+  $(".yes", c).onclick = () => send("yes");
+  $(".no", c).onclick = () => send("no, don't place it");
+}
+
+$("#chat-form").onsubmit = (e) => { e.preventDefault(); const i = $("#chat-input"); const t = i.value; i.value = ""; send(t); };
+$("#new-chat").onclick = async () => {
+  await api("/api/chat/reset", { method: "POST", body: { conversation_id: state.conv } }).catch(() => {});
+  state.conv = "c" + Date.now();
+  $$("#messages .msg:not(.intro)").forEach((m) => m.remove());
+};
+
+// ------------------------------------------------------------------ voice (bonus): speech in + out
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+if (!SR) $("#mic").title = "Voice input needs Chrome or Edge";
+$("#mic").onclick = () => {
+  if (!SR) return alert("Voice input needs Chrome or Edge.");
+  const r = new SR(); r.lang = "en-IN"; r.interimResults = true;
+  $("#mic").classList.add("on");
+  r.onresult = (e) => { const t = [...e.results].map((x) => x[0].transcript).join(""); $("#chat-input").value = t; if (e.results[e.results.length - 1].isFinal) { $("#chat-input").value = ""; send(t); } };
+  r.onend = () => $("#mic").classList.remove("on");
+  r.start();
+};
+$("#speak").onclick = () => { state.speak = !state.speak; $("#speak").classList.toggle("on", state.speak); $("#speak").textContent = state.speak ? "🔊" : "🔈"; if (!state.speak) speechSynthesis.cancel(); };
+
+boot();

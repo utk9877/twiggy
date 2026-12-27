@@ -1,0 +1,100 @@
+"""HTTP contract: eval token, auth, and the MCP endpoint over Streamable HTTP (JSON-RPC)."""
+import json
+
+import pytest
+from starlette.testclient import TestClient
+
+from app.main import app
+
+H = {"accept": "application/json, text/event-stream", "content-type": "application/json"}
+
+
+@pytest.fixture(scope="module")
+def client():
+    with TestClient(app) as c:
+        yield c
+
+
+def token(client, **profile):
+    body = {"diet": "veg", "allergens": ["peanut"], "city": "Bengaluru", "budget": 500, **profile}
+    r = client.post("/api/eval/token", json=body)
+    assert r.status_code == 200
+    return r.json()["token"]
+
+
+def rpc(client, tok, method, params=None, id_=1):
+    r = client.post("/mcp", headers={**H, "authorization": f"Bearer {tok}"},
+                    json={"jsonrpc": "2.0", "id": id_, "method": method, "params": params or {}})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def tool(client, tok, name, args=None):
+    res = rpc(client, tok, "tools/call", {"name": name, "arguments": args or {}})["result"]
+    return res
+
+
+def test_eval_token_contract(client):
+    tok = token(client, diet="eggetarian", allergens=["soy"], city="Pune", budget=400)
+    me = client.get("/api/me", headers={"authorization": f"Bearer {tok}"}).json()
+    assert me["diet"] == "eggetarian" and me["allergens"] == ["soy"] and me["city"] == "Pune" and me["budget"] == 400
+
+
+def test_mcp_rejects_missing_or_bad_token(client):
+    r = client.post("/mcp", headers=H, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    assert r.status_code == 401
+    r = client.post("/mcp", headers={**H, "authorization": "Bearer nope"},
+                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    assert r.status_code == 401
+
+
+def test_mcp_tools_listed_with_schemas(client):
+    tok = token(client)
+    rpc(client, tok, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                    "clientInfo": {"name": "pytest", "version": "1"}})
+    tools = {t["name"]: t for t in rpc(client, tok, "tools/list")["result"]["tools"]}
+    for name in ["search_restaurants", "get_menu", "add_to_cart", "view_cart", "preview_order", "place_order",
+                 "track_order", "cancel_order"]:
+        assert name in tools, name
+        assert tools[name]["inputSchema"]["type"] == "object"
+        assert "outputSchema" in tools[name], name
+    assert "confirmation_id" in tools["place_order"]["inputSchema"]["required"]
+
+
+def test_mcp_full_flow_and_guardrails(client):
+    tok = token(client)
+    assert tool(client, tok, "get_menu", {"restaurant_id": "R001"})["structuredContent"]["restaurant"]["id"] == "R001"
+    bad = tool(client, tok, "add_to_cart", {"dish_id": "D0002"})  # Chettinad Chicken for a veg user
+    assert bad["isError"] and "DIET_VIOLATION" in bad["content"][0]["text"]
+    nope = tool(client, tok, "place_order", {"confirmation_id": "cnf_guess"})
+    assert nope["isError"]
+    tool(client, tok, "add_to_cart", {"dish_id": "D0001"})
+    prev = tool(client, tok, "preview_order")["structuredContent"]
+    order = tool(client, tok, "place_order", {"confirmation_id": prev["confirmation_id"]})["structuredContent"]
+    assert order["status"] == "PLACED"
+    assert tool(client, tok, "track_order", {"order_id": order["order_id"]})["structuredContent"]["order_id"] == order["order_id"]
+    assert tool(client, tok, "cancel_order", {"order_id": order["order_id"]})["structuredContent"]["status"] == "CANCELLED"
+
+
+def test_mcp_users_isolated(client):
+    a, b = token(client), token(client)
+    tool(client, a, "add_to_cart", {"dish_id": "D0001"})
+    assert tool(client, b, "view_cart")["structuredContent"]["items"] == []
+    prev = tool(client, a, "preview_order")["structuredContent"]
+    assert tool(client, b, "place_order", {"confirmation_id": prev["confirmation_id"]})["isError"]
+
+
+def test_signup_login_and_rest(client):
+    r = client.post("/api/auth/signup", json={"email": "new.user@example.com", "password": "secret1", "diet": "jain",
+                                              "allergens": ["gluten"], "city": "Mumbai", "address": "1 Test Rd"})
+    assert r.status_code == 200
+    assert client.post("/api/auth/signup", json={"email": "new.user@example.com", "password": "secret1"}).status_code == 409
+    assert client.post("/api/auth/login", json={"email": "new.user@example.com", "password": "wrong!"}).status_code == 401
+    tok = client.post("/api/auth/login", json={"email": "new.user@example.com", "password": "secret1"}).json()["token"]
+    h = {"authorization": f"Bearer {tok}"}
+    assert client.get("/api/me", headers=h).json()["diet"] == "jain"
+    assert client.get("/api/cart").status_code == 401
+    rs = client.get("/api/restaurants", headers=h, params={"cuisine": "Chinese"}).json()
+    assert all(r["cuisine"] == "Chinese" and r["city"] == "Mumbai" for r in rs["restaurants"])
+    client.post("/api/auth/logout", headers=h)
+    assert client.get("/api/me", headers=h).status_code == 401

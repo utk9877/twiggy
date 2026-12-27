@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Twiggy Genie</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="logo">T</span> Twiggy <span class="genie">Genie</span></div>
+  <nav id="nav" hidden>
+    <button class="link" data-view="chat">Chat</button>
+    <button class="link" data-view="orders">Orders</button>
+    <button class="link" data-view="profile">Profile</button>
+    <button class="link" data-view="mcp">Connect MCP</button>
+    <span id="who" class="muted"></span>
+    <button class="link" id="logout">Log out</button>
+  </nav>
+</header>
+
+<!-- AUTH -->
+<section id="auth" class="view auth">
+  <div class="card auth-card">
+    <h1>Order food by just asking.</h1>
+    <p class="muted">Genie respects your diet and allergies, stays in budget and always asks before ordering.</p>
+    <div class="tabs">
+      <button class="tab active" data-tab="login">Log in</button>
+      <button class="tab" data-tab="signup">Sign up</button>
+    </div>
+    <form id="login-form" class="form">
+      <input name="email" type="email" placeholder="Email" required autocomplete="username">
+      <input name="password" type="password" placeholder="Password" required autocomplete="current-password">
+      <button class="primary" type="submit">Log in</button>
+    </form>
+    <form id="signup-form" class="form" hidden>
+      <input name="name" placeholder="Name">
+      <input name="email" type="email" placeholder="Email" required>
+      <input name="password" type="password" placeholder="Password (6+ chars)" required minlength="6">
+      <div class="row">
+        <select name="diet"><option value="veg">Vegetarian</option><option value="jain">Jain</option>
+          <option value="eggetarian">Eggetarian</option><option value="nonveg">Non-veg</option></select>
+        <select name="city"><option>Bengaluru</option><option>Mumbai</option><option>Delhi</option>
+          <option>Hyderabad</option><option>Chennai</option><option>Pune</option></select>
+      </div>
+      <input name="address" placeholder="Delivery address">
+      <div class="allergen-picks"></div>
+      <input name="budget" type="number" min="0" placeholder="Default budget per order (₹)">
+      <button class="primary" type="submit">Create account</button>
+    </form>
+    <p id="auth-error" class="error"></p>
+    <div class="demo">
+      <p class="muted small">Test logins (password <code>twiggy123</code>):</p>
+      <button class="chip demo-login" data-email="demo@twiggy.app">Asha · veg, peanut allergy · Bengaluru</button>
+      <button class="chip demo-login" data-email="jain@twiggy.app">Mehul · Jain, gluten-free · Mumbai</button>
+      <button class="chip demo-login" data-email="foodie@twiggy.app">Ravi · non-veg, shellfish allergy · Hyderabad</button>
+    </div>
+  </div>
+</section>
+
+<!-- CHAT -->
+<section id="chat" class="view main-grid" hidden>
+  <div class="chat-col card">
+    <div id="messages" class="messages">
+      <div class="msg bot intro">
+        <div class="bubble">Hi! Tell me what you're craving: <em>"something spicy under ₹300 that arrives in 30 minutes"</em>,
+        <em>"paneer biryani for two"</em>, or <em>"kuch meetha bhejo under 150"</em>. I'll always show you the
+        cart and wait for your <b>yes</b> before ordering.</div>
+      </div>
+    </div>
+    <div class="suggestions" id="suggestions"></div>
+    <form id="chat-form" class="composer">
+      <button type="button" id="mic" class="icon" title="Speak (voice input)">🎤</button>
+      <input id="chat-input" autocomplete="off" placeholder="Ask Genie… e.g. a vegetarian dinner without dairy under 350">
+      <button type="button" id="speak" class="icon" title="Read replies aloud">🔈</button>
+      <button class="primary" type="submit" id="send">Send</button>
+    </form>
+    <div class="composer-foot muted small">
+      <span id="turn-stats"></span>
+      <button class="link small" id="new-chat">New chat</button>
+    </div>
+  </div>
+  <aside class="side-col">
+    <div class="card">
+      <h3>Your cart</h3>
+      <div id="cart"></div>
+    </div>
+    <div class="card" id="tracking-card" hidden>
+      <h3>Live order</h3>
+      <div id="tracking"></div>
+    </div>
+    <div class="card small muted" id="profile-mini"></div>
+  </aside>
+</section>
+
+<!-- ORDERS -->
+<section id="orders" class="view narrow" hidden>
+  <div class="card"><h2>Your orders</h2><div id="orders-list"></div></div>
+</section>
+
+<!-- PROFILE -->
+<section id="profile" class="view narrow" hidden>
+  <div class="card">
+    <h2>Profile</h2>
+    <form id="profile-form" class="form">
+      <label>Name <input name="name"></label>
+      <label>Diet <select name="diet"><option value="veg">Vegetarian</option><option value="jain">Jain</option>
+        <option value="eggetarian">Eggetarian</option><option value="nonveg">Non-veg</option></select></label>
+      <label>City <select name="city"><option>Bengaluru</option><option>Mumbai</option><option>Delhi</option>
+        <option>Hyderabad</option><option>Chennai</option><option>Pune</option></select></label>
+      <label>Delivery address <input name="address"></label>
+      <label>Default budget per order (₹) <input name="budget" type="number" min="0"></label>
+      <div class="allergen-picks"></div>
+      <button class="primary" type="submit">Save</button>
+      <span id="profile-saved" class="muted small"></span>
+    </form>
+  </div>
+</section>
+
+<!-- MCP -->
+<section id="mcp" class="view narrow" hidden>
+  <div class="card">
+    <h2>Use Twiggy from Claude, Cursor or MCP Inspector</h2>
+    <p>Twiggy's MCP server is at <code id="mcp-url"></code> (Streamable HTTP). Authenticate with a bearer token
+      that belongs to your account; every cart and order stays yours.</p>
+    <button class="primary" id="mint">Create an MCP token</button>
+    <pre id="mcp-token" class="code" hidden></pre>
+    <h3>Claude Desktop / Cursor config</h3>
+    <pre id="mcp-config" class="code"></pre>
+    <h3>MCP Inspector</h3>
+    <pre class="code">npx @modelcontextprotocol/inspector
+# Transport: Streamable HTTP · URL: <span class="mcp-url-inline"></span>
+# Authentication: Bearer token → paste the token above</pre>
+  </div>
+</section>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

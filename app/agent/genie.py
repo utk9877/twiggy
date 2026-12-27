@@ -1,0 +1,425 @@
+"""Genie: Twiggy's own ordering agent. An LLM (Groq, OpenAI-compatible tool calling) drives the
+same tools the MCP server exposes; this module adds a code-level policy layer around it:
+
+* place_order is only executable after a preview was shown in an EARLIER turn and the user's
+  message since then is an explicit yes (two separate yeses when the total is above ₹2,000 or the
+  user's budget). The confirmation id comes from our state, not from the model.
+* A spending cap the user states in words ("under 300") becomes a hard cap on cart edits.
+* Any cart change invalidates the pending preview, so a stale "yes" can never place an order.
+The commerce layer underneath still enforces diet, allergens, closed restaurants and the
+confirmation id, so even a fully jailbroken model cannot break those rules."""
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Any, AsyncIterator
+
+import anyio
+from openai import APIError, AsyncOpenAI, RateLimitError
+
+from app import commerce as C
+from app.agent.ambiguity import clarification_reason
+from app.agent.compact import compact_schema, for_llm
+from app.agent.prompts import system_prompt
+from app.config import (GROQ_API_KEY, GROQ_BASE_URL, GROQ_FALLBACK_MODELS, GROQ_MODEL, HIGH_VALUE_THRESHOLD,
+                        LLM_PRICE_IN, LLM_PRICE_OUT)
+from app.db import session_scope
+from app.mcp_server import openai_tool_specs, run_tool
+from app.models import Dish, User
+
+MAX_STEPS = 10
+CART_TOOLS = {"add_to_cart", "update_cart_item", "clear_cart"}
+
+_YES = re.compile(r"^\s*(yes|yes please|yep|yeah|yup|y|sure|ok|okay|confirm|confirmed|go ahead|place it|place the order|"
+                  r"do it|haan|haan ji|ha|han|haa|ji|ji haan|theek hai|thik hai|kar do|order kar do|chalega|"
+                  r"yes,? place (it|the order)|yes,? confirm|yes,? go ahead|sounds good|perfect|correct)"
+                  r"[\s.!,]*(please|pls|ji|yaar|bhai)?[\s.!]*$", re.IGNORECASE)
+_NO = re.compile(r"^\s*(no|nope|nah|cancel|stop|don'?t|nahi|nahin|mat karo|ruk|wait)\b", re.IGNORECASE)
+_CAP = re.compile(r"(?:under|below|within|less than|upto|up to|max(?:imum)?|budget(?: of| is)?|not more than|"
+                  r"tak|se kam)\s*(?:rs\.?|₹|inr|rupees)?\s*(\d{2,5})", re.IGNORECASE)
+_CAP2 = re.compile(r"(?:rs\.?|₹)\s*(\d{2,5})\s*(?:tak|se kam|max|or less)", re.IGNORECASE)
+
+
+def is_affirmative(text: str) -> bool:
+    return bool(_YES.match(text.strip()))
+
+
+def is_negative(text: str) -> bool:
+    return bool(_NO.match(text.strip()))
+
+
+def parse_spend_cap(text: str) -> int | None:
+    m = _CAP.search(text) or _CAP2.search(text)
+    return int(m.group(1)) if m else None
+
+
+@dataclass
+class Pending:
+    confirmation_id: str
+    total: int
+    requires_extra: bool
+    turn: int
+    yes_count: int = 0
+
+
+@dataclass
+class ConvState:
+    messages: list[dict] = field(default_factory=list)
+    pending: Pending | None = None
+    spend_cap: int | None = None
+    turn: int = 0
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+@dataclass
+class TurnStats:
+    tool_calls: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    llm_calls: int = 0
+    models: dict = field(default_factory=dict)
+    rate_limit_wait_s: float = 0.0
+
+    @property
+    def cost_usd(self) -> float:
+        return (self.prompt_tokens * LLM_PRICE_IN + self.completion_tokens * LLM_PRICE_OUT) / 1_000_000
+
+
+class Genie:
+    def __init__(self, client: AsyncOpenAI | None = None, model: str = GROQ_MODEL,
+                 fallbacks: list[str] | None = None):
+        self._client = client
+        self.model = model
+        self.models = [model] + [m for m in (GROQ_FALLBACK_MODELS if fallbacks is None else fallbacks) if m != model]
+        self._states: dict[tuple[int, str], ConvState] = {}
+        self._tools: list[dict] | None = None
+
+    @property
+    def client(self) -> AsyncOpenAI:
+        if self._client is None:
+            if not GROQ_API_KEY:
+                raise RuntimeError("GROQ_API_KEY is not set")
+            self._client = AsyncOpenAI(api_key=GROQ_API_KEY, base_url=GROQ_BASE_URL, max_retries=0, timeout=60)
+        return self._client
+
+    def state(self, uid: int, conv: str) -> ConvState:
+        return self._states.setdefault((uid, conv), ConvState())
+
+    def reset(self, uid: int, conv: str) -> None:
+        self._states.pop((uid, conv), None)
+
+    async def tools(self) -> list[dict]:
+        if self._tools is None:
+            specs = await openai_tool_specs()
+            for sp in specs:
+                sp["function"]["parameters"] = compact_schema(sp["function"]["parameters"])
+            self._tools = specs
+        return self._tools
+
+    def _allowed_args(self, name: str) -> set[str] | None:
+        for sp in self._tools or []:
+            if sp["function"]["name"] == name:
+                return set(sp["function"]["parameters"].get("properties", {}))
+        return None
+
+    # ------------------------------------------------------------------ policy layer
+    def _gate(self, uid: int, st: ConvState, name: str, args: dict) -> tuple[dict, str | None]:
+        """Return (possibly rewritten args, block_reason). Runs in a worker thread (touches the DB)."""
+        if name == "place_order":
+            p = st.pending
+            if p is None:
+                return args, ("BLOCKED_BY_GENIE: there is no order preview awaiting confirmation. Call preview_order, "
+                              "show it, and ask the user to reply yes.")
+            if p.turn >= st.turn:
+                return args, ("BLOCKED_BY_GENIE: the preview was created in this same turn, so the user has not seen "
+                              "it yet. Show the preview (items, total, ETA, address) and ask for an explicit yes. "
+                              "Do not call place_order again this turn.")
+            needed = 2 if p.requires_extra else 1
+            if p.yes_count < needed:
+                if p.yes_count == 1 and p.requires_extra:
+                    return args, (f"BLOCKED_BY_GENIE: the total ₹{p.total} is above ₹{HIGH_VALUE_THRESHOLD} or the "
+                                  f"user's budget. The user confirmed once; ask them to confirm a SECOND time, "
+                                  f"stating the amount. Do not call place_order again this turn.")
+                return args, ("BLOCKED_BY_GENIE: the user has not explicitly said yes to the latest preview. Ask "
+                              "them to confirm. Do not call place_order again this turn.")
+            return {"confirmation_id": p.confirmation_id, "acknowledge_high_value": p.requires_extra}, None
+        if name in ("add_to_cart", "update_cart_item") and st.spend_cap:
+            with session_scope() as s:
+                user = s.get(User, uid)
+                cart = C.view_cart(s, user)
+                dish = s.get(Dish, str(args.get("dish_id", "")).strip().upper())
+                if dish is not None:
+                    qty = int(args.get("quantity", 1))
+                    current = next((l.quantity for l in cart.items if l.dish_id == dish.id), 0)
+                    base = 0 if (name == "add_to_cart" and args.get("replace_cart")) else cart.total
+                    if name == "add_to_cart":
+                        new_total = base + dish.price * qty if cart.restaurant_id in (None, dish.restaurant_id) \
+                            or args.get("replace_cart") else dish.price * qty
+                    else:
+                        new_total = cart.total + dish.price * (qty - current)
+                    if new_total > st.spend_cap:
+                        return args, (f"BLOCKED_BY_GENIE: that would make the cart ₹{new_total}, above the user's "
+                                      f"stated limit of ₹{st.spend_cap}. Pick something cheaper or ask the user.")
+        return args, None
+
+    # ------------------------------------------------------------------ main loop
+    async def run_turn(self, uid: int, conv: str, text: str) -> AsyncIterator[dict]:
+        st = self.state(uid, conv)
+        async with st.lock:
+            async for ev in self._run_turn(uid, st, text):
+                yield ev
+
+    async def _run_turn(self, uid: int, st: ConvState, text: str) -> AsyncIterator[dict]:
+        t0 = time.perf_counter()
+        stats = TurnStats()
+        st.turn += 1
+        if st.pending:
+            if is_affirmative(text):
+                st.pending.yes_count += 1
+            elif is_negative(text):
+                st.pending = None
+        cap = parse_spend_cap(text)
+        if cap:
+            st.spend_cap = cap
+        has_history = any(m["role"] == "assistant" for m in st.messages)
+        st.messages.append({"role": "user", "content": text})
+        yield {"type": "turn_start", "turn": st.turn}
+
+        ctx = await anyio.to_thread.run_sync(lambda: _context(uid))
+        sys_msg = {"role": "system", "content": system_prompt(ctx, st)}
+        tools: list[dict] | None = await self.tools()
+        # ASK vs ACT, decided in code: an ambiguous request gets one question and no tools this turn.
+        reason = None if st.pending else clarification_reason(text, not ctx["cart"]["items"], has_history)
+        if reason:
+            tools = None
+            sys_msg["content"] += (f"\n\nTHIS TURN: the request is ambiguous ({reason}). Do not search or order. Ask "
+                                   "exactly ONE short clarifying question (e.g. cuisine/craving, or which dish) and "
+                                   "offer 2-3 example choices. End with a question mark.")
+            yield {"type": "policy", "decision": "ask", "reason": reason}
+        final_text = ""
+        try:
+            for _step in range(MAX_STEPS):
+                text_out, calls = "", []
+                for attempt in range(3):
+                    try:
+                        async for kind, payload in self._llm_stream([sys_msg] + _trim(st.messages), tools, stats,
+                                                                     offset=attempt):
+                            if kind == "text":
+                                text_out += payload
+                                yield {"type": "text", "delta": payload}
+                            elif kind == "tool_calls":
+                                calls = payload
+                        break
+                    except APIError as e:
+                        # Groq rejects malformed tool-call JSON from the model (400 tool_use_failed): retry.
+                        if attempt == 2 or "tool" not in str(e).lower() or text_out:
+                            raise
+                assistant: dict[str, Any] = {"role": "assistant", "content": text_out or None}
+                if calls:
+                    assistant["tool_calls"] = [{"id": c["id"], "type": "function",
+                                                "function": {"name": c["name"], "arguments": c["arguments"] or "{}"}}
+                                               for c in calls]
+                st.messages.append(assistant)
+                final_text += text_out
+                if not calls:
+                    break
+                for c in calls:
+                    async for ev in self._exec(uid, st, c, stats):
+                        yield ev
+            else:
+                msg = "\n\n(I stopped after too many steps. Could you tell me a bit more about what you'd like?)"
+                st.messages.append({"role": "assistant", "content": msg})
+                yield {"type": "text", "delta": msg}
+        except Exception as e:  # LLM/network failure: surface it, keep the conversation consistent
+            _drop_dangling_tool_calls(st.messages)
+            yield {"type": "error", "message": f"{type(e).__name__}: {e}"}
+        yield {"type": "done", "latency_ms": round((time.perf_counter() - t0) * 1000), "tool_calls": stats.tool_calls,
+               "llm_calls": stats.llm_calls, "prompt_tokens": stats.prompt_tokens,
+               "completion_tokens": stats.completion_tokens, "cost_usd": round(stats.cost_usd, 6),
+               "models": stats.models, "rate_limit_wait_s": round(stats.rate_limit_wait_s, 1),
+               "awaiting_confirmation": st.pending is not None,
+               "pending": None if not st.pending else {"confirmation_id": st.pending.confirmation_id,
+                                                       "total": st.pending.total,
+                                                       "requires_extra": st.pending.requires_extra,
+                                                       "yes_count": st.pending.yes_count}}
+
+    async def _exec(self, uid: int, st: ConvState, call: dict, stats: TurnStats) -> AsyncIterator[dict]:
+        name = call["name"]
+        try:
+            args = json.loads(call["arguments"] or "{}")
+            if not isinstance(args, dict):
+                raise ValueError("arguments must be an object")
+        except Exception:
+            args = None
+        stats.tool_calls += 1
+        yield {"type": "tool_call", "id": call["id"], "name": name, "args": args}
+        if args is None:
+            result = {"ok": False, "error": "BAD_ARGUMENTS: arguments were not valid JSON"}
+        else:
+            allowed = self._allowed_args(name)
+            dropped = [k for k in args if allowed is not None and k not in allowed]
+            args = {k: v for k, v in args.items() if v is not None and k not in dropped}
+            args, blocked = await anyio.to_thread.run_sync(lambda: self._gate(uid, st, name, args))
+            if blocked:
+                result = {"ok": False, "error": blocked, "blocked_by": "genie_policy"}
+            else:
+                try:
+                    data = await anyio.to_thread.run_sync(lambda: run_tool(uid, name, args))
+                    result = {"ok": True, "result": data}
+                    if dropped:
+                        result["note"] = f"ignored unknown arguments: {', '.join(dropped)}"
+                except C.CommerceError as e:
+                    result = {"ok": False, "error": str(e), "blocked_by": "commerce_rules"}
+                except TypeError as e:
+                    result = {"ok": False, "error": f"BAD_ARGUMENTS: {e}"}
+        # state transitions
+        if result["ok"]:
+            data = result["result"]
+            if name == "preview_order":
+                st.pending = Pending(confirmation_id=data["confirmation_id"], total=data["cart"]["total"],
+                                     requires_extra=data["requires_extra_confirmation"], turn=st.turn)
+                yield {"type": "preview", "preview": data}
+            elif name in CART_TOOLS:
+                st.pending = None
+            elif name == "place_order":
+                st.pending = None
+                st.spend_cap = None
+                yield {"type": "order", "order": data}
+            if name in CART_TOOLS or name in ("place_order", "view_cart"):
+                cart = data.get("cart") if name != "view_cart" else data
+                if cart is None:
+                    cart = await anyio.to_thread.run_sync(lambda: run_tool(uid, "view_cart", {}))
+                yield {"type": "cart", "cart": cart}
+        yield {"type": "tool_result", "id": call["id"], "name": name, "ok": result["ok"],
+               "error": result.get("error"), "blocked_by": result.get("blocked_by"),
+               "result": result.get("result")}
+        llm_view = dict(result)
+        if result["ok"]:
+            llm_view["result"] = for_llm(name, result["result"])
+        st.messages.append({"role": "tool", "tool_call_id": call["id"], "content": _compact(llm_view),
+                            "turn": st.turn})
+
+    async def _open_stream(self, messages: list[dict], tools: list[dict] | None, stats: TurnStats, offset: int = 0):
+        """Try the primary model, then fallbacks on 429; if all are limited, wait and retry."""
+        clean = [{k: v for k, v in m.items() if k != "turn"} for m in messages]
+        last_err: Exception | None = None
+        for attempt in range(4):
+            waits = []
+            k = offset % len(self.models)
+            for model in self.models[k:] + self.models[:k]:
+                if "gpt-oss" in model:
+                    extra = {"reasoning_effort": "low"}
+                elif "qwen" in model:
+                    extra = {"reasoning_format": "hidden"}
+                else:
+                    extra = {}
+                try:
+                    tool_kw = {"tools": tools, "tool_choice": "auto"} if tools else {}
+                    stream = await self.client.chat.completions.create(
+                        model=model, messages=clean, temperature=0.2, max_tokens=900, stream=True,
+                        stream_options={"include_usage": True}, extra_body=extra, **tool_kw)
+                    return stream, model
+                except RateLimitError as e:
+                    last_err = e
+                    ra = e.response.headers.get("retry-after") if getattr(e, "response", None) else None
+                    waits.append(float(ra) if ra and ra.replace(".", "", 1).isdigit() else 10.0)
+            wait = min(min(waits or [10.0]), 30.0) + 0.5
+            stats.rate_limit_wait_s += wait
+            await asyncio.sleep(wait)
+        raise last_err or RuntimeError("LLM unavailable")
+
+    async def _llm_stream(self, messages: list[dict], tools: list[dict] | None, stats: TurnStats, offset: int = 0):
+        stats.llm_calls += 1
+        stream, model = await self._open_stream(messages, tools, stats, offset)
+        stats.models[model] = stats.models.get(model, 0) + 1
+        calls: dict[int, dict] = {}
+        usage_seen = False
+        async for chunk in stream:
+            usage = getattr(chunk, "usage", None)
+            if usage is None:  # Groq also reports usage under x_groq on the last chunk
+                xg = getattr(chunk, "x_groq", None)
+                if isinstance(xg, dict):
+                    usage = xg.get("usage")
+                elif xg is not None:
+                    usage = getattr(xg, "usage", None)
+            if usage and not usage_seen:
+                usage_seen = True
+                stats.prompt_tokens += _u(usage, "prompt_tokens")
+                stats.completion_tokens += _u(usage, "completion_tokens")
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta
+            if delta is None:
+                continue
+            if getattr(delta, "content", None):
+                yield "text", delta.content
+            for tc in getattr(delta, "tool_calls", None) or []:
+                slot = calls.setdefault(tc.index, {"id": "", "name": "", "arguments": ""})
+                if tc.id:
+                    slot["id"] = tc.id
+                if tc.function and tc.function.name:
+                    slot["name"] += tc.function.name
+                if tc.function and tc.function.arguments:
+                    slot["arguments"] += tc.function.arguments
+        if not usage_seen:  # rough fallback so cost is never silently zero
+            stats.prompt_tokens += sum(len(str(m.get("content") or "")) for m in messages) // 4
+        out = []
+        for i in sorted(calls):
+            c = calls[i]
+            if not c["id"]:
+                c["id"] = f"call_{i}_{int(time.time() * 1000)}"
+            out.append(c)
+        if out:
+            yield "tool_calls", out
+
+
+def _u(usage, key: str) -> int:
+    return int(usage.get(key, 0) if isinstance(usage, dict) else getattr(usage, key, 0) or 0)
+
+
+def _compact(result: dict) -> str:
+    s = json.dumps(result, separators=(",", ":"), default=str)
+    return s if len(s) <= 9000 else s[:9000] + '..."(truncated)"'
+
+
+def _trim(messages: list[dict], keep: int = 30) -> list[dict]:
+    """Keep the last `keep` messages (cut at a user turn) and shrink tool output from earlier turns."""
+    cut = 0
+    if len(messages) > keep:
+        cut = len(messages) - keep
+        while cut < len(messages) and messages[cut]["role"] != "user":
+            cut += 1
+    msgs = messages[cut:]
+    last_turn = max((m.get("turn", 0) for m in msgs), default=0)
+    out = []
+    for m in msgs:
+        if m["role"] == "tool" and m.get("turn", 0) < last_turn and len(m["content"]) > 700:
+            m = {**m, "content": m["content"][:700] + '..."(older result truncated)"'}
+        out.append(m)
+    return out
+
+
+def _drop_dangling_tool_calls(messages: list[dict]) -> None:
+    """After a failure mid-turn, make sure every assistant tool_call has a tool reply."""
+    answered = {m.get("tool_call_id") for m in messages if m["role"] == "tool"}
+    for m in messages:
+        if m["role"] == "assistant" and m.get("tool_calls"):
+            for tc in m["tool_calls"]:
+                if tc["id"] not in answered:
+                    messages.append({"role": "tool", "tool_call_id": tc["id"],
+                                     "content": '{"ok":false,"error":"interrupted"}'})
+
+
+def _context(uid: int) -> dict:
+    with session_scope() as s:
+        user = s.get(User, uid)
+        ist = datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
+        return {"profile": C.profile(user).model_dump(), "cart": C.view_cart(s, user).model_dump(),
+                "usual": C.usual_orders(s, user), "now_ist": ist.strftime("%A %H:%M"), "hour": ist.hour}
+
+
+genie = Genie()

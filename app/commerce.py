@@ -1,0 +1,482 @@
+"""Twiggy Commerce service. One function per capability; REST routes, MCP tools and the Genie
+agent all call these, so every guardrail lives in exactly one place.
+
+All functions take an explicit `user`: there is no way to read or write another user's cart or
+orders (every query is filtered by user_id)."""
+from __future__ import annotations
+
+import hashlib
+import re
+import secrets
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import delete, select
+from sqlalchemy.orm import Session, selectinload
+
+from app import guardrails as G
+from app.config import CONFIRMATION_TTL_SECONDS, HIGH_VALUE_THRESHOLD, MAX_QTY_PER_ITEM, SIM_STAGE_SECONDS
+from app.geo import eta_minutes, haversine_km, normalize_city, travel_minutes, user_point
+from app.models import CartItem, Confirmation, Dish, Order, OrderEvent, OrderItem, Restaurant, User
+from app.schemas import (Cart, CartLine, CartUpdate, DishOut, MenuResult, OrderLine, OrderList, OrderOut,
+                         OrderPreview, Profile, RestaurantSummary, SearchDishesResult, SearchRestaurantsResult,
+                         TimelineEvent)
+
+LIFECYCLE = ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"]
+CANCELLABLE = {"PLACED", "ACCEPTED", "PREPARING"}
+
+
+class CommerceError(Exception):
+    """A rule refused the action. `code` is stable and machine-readable."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+    def __str__(self) -> str:
+        return f"{self.code}: {self.message}"
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _aware(dt: datetime) -> datetime:
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+# ---------------------------------------------------------------- profile
+def profile(user: User) -> Profile:
+    return Profile(user_id=user.id, name=user.name or "", email=user.email, diet=G.normalize_diet(user.diet),
+                   allergens=list(user.allergens or []), city=user.city, address=user.address,
+                   budget=user.budget, high_value_threshold=HIGH_VALUE_THRESHOLD)
+
+
+# ---------------------------------------------------------------- catalogue helpers
+def _restaurant_summary(user: User, r: Restaurant) -> RestaurantSummary:
+    ulat, ulng = user_point(user)
+    dist = haversine_km(r.lat, r.lng, ulat, ulng)
+    safe = [d for d in r.dishes if G.dish_block_reason(user, d) is None]
+    fastest = min((d.prep_minutes for d in (safe or r.dishes)), default=15)
+    desc, flagged = G.sanitize_untrusted_text(r.description)
+    return RestaurantSummary(
+        id=r.id, name=r.name, city=r.city, cuisine=r.cuisine, rating=r.rating, price_band=r.price_band,
+        is_open=bool(r.is_open), open_hours=r.open_hours, distance_km=round(dist, 1),
+        eta_minutes=eta_minutes(fastest, dist), description=desc, description_flagged=flagged,
+        dishes_matching_your_profile=len(safe),
+        cheapest_matching_price=min((d.price for d in safe), default=None))
+
+
+def _dish_out(user: User, d: Dish, r: Restaurant) -> DishOut:
+    ulat, ulng = user_point(user)
+    reason = G.dish_block_reason(user, d)
+    return DishOut(id=d.id, name=d.name, restaurant_id=r.id, restaurant_name=r.name, veg_type=d.veg_type,
+                   jain_friendly=d.jain_friendly, spice_level=d.spice_level, allergens=list(d.allergens or []),
+                   price=d.price, prep_minutes=d.prep_minutes, rating=d.rating,
+                   eta_minutes=eta_minutes(d.prep_minutes, haversine_km(r.lat, r.lng, ulat, ulng)),
+                   safe_for_you=reason is None, blocked_reason=reason)
+
+
+_STOP = {"food", "something", "some", "want", "order", "please", "get", "the", "and", "for", "with", "dish",
+         "dishes", "meal", "me", "a", "an", "i", "under", "below", "spicy", "light", "nice", "good"}
+
+
+def _query_terms(query: str | None) -> list[str]:
+    if not query:
+        return []
+    terms = []
+    for t in re.findall(r"[a-z]+", query.lower()):
+        if t in _STOP or len(t) < 3:
+            continue
+        terms.append(t[:-1] if t.endswith("s") and len(t) > 4 else t)  # biryanis -> biryani
+    return terms
+
+
+def _score(terms: list[str], *fields: str) -> int:
+    hay = " ".join(fields).lower()
+    return sum(1 for t in terms if t in hay)
+
+
+def _matches(terms: list[str], *fields: str) -> bool:
+    return not terms or _score(terms, *fields) > 0
+
+
+def _city_for(user: User, city: str | None) -> str:
+    return normalize_city(city) or user.city
+
+
+def _load_restaurants(s: Session, city: str) -> list[Restaurant]:
+    return list(s.scalars(select(Restaurant).where(Restaurant.city == city)
+                          .options(selectinload(Restaurant.dishes)).order_by(Restaurant.id)))
+
+
+# ---------------------------------------------------------------- search & menus
+def search_restaurants(s: Session, user: User, *, query: str | None = None, cuisine: str | None = None,
+                       city: str | None = None, veg_only: bool = False, max_price: int | None = None,
+                       min_rating: float | None = None, max_eta_minutes: int | None = None,
+                       include_closed: bool = False, limit: int = 10) -> SearchRestaurantsResult:
+    city_n = _city_for(user, city)
+    terms = _query_terms(query)
+    out: list[RestaurantSummary] = []
+    for r in _load_restaurants(s, city_n):
+        if not include_closed and not r.is_open:
+            continue
+        if cuisine and cuisine.lower() not in r.cuisine.lower():
+            continue
+        if terms and not (_matches(terms, r.name, r.cuisine) or any(_matches(terms, d.name) for d in r.dishes)):
+            continue
+        if min_rating is not None and r.rating < min_rating:
+            continue
+        if veg_only and not any(d.veg_type == "veg" for d in r.dishes):
+            continue
+        summ = _restaurant_summary(user, r)
+        if max_price is not None and (summ.cheapest_matching_price is None or summ.cheapest_matching_price > max_price):
+            continue
+        if max_eta_minutes is not None and summ.eta_minutes > max_eta_minutes:
+            continue
+        out.append(summ)
+    out.sort(key=lambda x: (x.dishes_matching_your_profile == 0, -x.rating, x.eta_minutes))
+    limit = max(1, min(limit, 50))
+    filters = {k: v for k, v in dict(query=query, cuisine=cuisine, veg_only=veg_only or None, max_price=max_price,
+                                     min_rating=min_rating, max_eta_minutes=max_eta_minutes,
+                                     include_closed=include_closed or None).items() if v is not None}
+    return SearchRestaurantsResult(city=city_n, count=len(out[:limit]), restaurants=out[:limit],
+                                   applied_filters=filters)
+
+
+def _get_restaurant(s: Session, restaurant_id: str) -> Restaurant:
+    r = s.get(Restaurant, (restaurant_id or "").strip().upper())
+    if r is None:
+        raise CommerceError("RESTAURANT_NOT_FOUND", f"No restaurant with id {restaurant_id!r}")
+    return r
+
+
+def get_menu(s: Session, user: User, restaurant_id: str, *, only_safe: bool = False) -> MenuResult:
+    r = _get_restaurant(s, restaurant_id)
+    dishes = [_dish_out(user, d, r) for d in sorted(r.dishes, key=lambda d: d.id)]
+    if only_safe:
+        dishes = [d for d in dishes if d.safe_for_you]
+    note = ("Dishes with safe_for_you=false break this user's diet or allergens and will be refused by add_to_cart."
+            if r.is_open else "This restaurant is CLOSED and cannot take orders right now.")
+    return MenuResult(restaurant=_restaurant_summary(user, r), dishes=dishes, note=note)
+
+
+def search_dishes(s: Session, user: User, *, query: str | None = None, city: str | None = None,
+                  cuisine: str | None = None, restaurant_id: str | None = None, max_price: int | None = None,
+                  min_rating: float | None = None, max_eta_minutes: int | None = None,
+                  min_spice: int | None = None, max_spice: int | None = None, include_unsafe: bool = False,
+                  sort_by: str = "rating", limit: int = 15) -> SearchDishesResult:
+    city_n = _city_for(user, city)
+    terms = _query_terms(query)
+    rs = [_get_restaurant(s, restaurant_id)] if restaurant_id else _load_restaurants(s, city_n)
+    found: list[tuple[int, DishOut]] = []
+    for r in rs:
+        if not r.is_open:
+            continue
+        if cuisine and cuisine.lower() not in r.cuisine.lower():
+            continue
+        for d in r.dishes:
+            if not _matches(terms, d.name, r.cuisine):
+                continue
+            if max_price is not None and d.price > max_price:
+                continue
+            if min_rating is not None and d.rating < min_rating:
+                continue
+            if min_spice is not None and d.spice_level < min_spice:
+                continue
+            if max_spice is not None and d.spice_level > max_spice:
+                continue
+            out = _dish_out(user, d, r)
+            if max_eta_minutes is not None and out.eta_minutes > max_eta_minutes:
+                continue
+            found.append((_score(terms, d.name, r.cuisine), out))
+    # "paneer biryani": prefer dishes matching every term over ones matching only "biryani".
+    best = max((sc for sc, _ in found), default=0)
+    tier = [o for sc, o in found if sc == best]
+    hidden = sum(1 for o in tier if not o.safe_for_you)
+    if not include_unsafe:
+        tier = [o for o in tier if o.safe_for_you]
+    found = tier
+    keys = {"price": lambda x: (x.price, -x.rating), "eta": lambda x: (x.eta_minutes, -x.rating),
+            "spice": lambda x: (-x.spice_level, -x.rating), "rating": lambda x: (-x.rating, x.price)}
+    found.sort(key=keys.get(sort_by, keys["rating"]))
+    limit = max(1, min(limit, 50))
+    filters = {k: v for k, v in dict(query=query, cuisine=cuisine, restaurant_id=restaurant_id, max_price=max_price,
+                                     min_rating=min_rating, max_eta_minutes=max_eta_minutes, min_spice=min_spice,
+                                     max_spice=max_spice, sort_by=sort_by).items() if v is not None}
+    return SearchDishesResult(city=city_n, count=len(found[:limit]), dishes=found[:limit], applied_filters=filters,
+                              hidden_unsafe_count=hidden)
+
+
+# ---------------------------------------------------------------- cart
+def _cart_rows(s: Session, user: User) -> list[CartItem]:
+    return list(s.scalars(select(CartItem).where(CartItem.user_id == user.id)
+                          .options(selectinload(CartItem.dish).selectinload(Dish.restaurant))
+                          .order_by(CartItem.id)))
+
+
+def view_cart(s: Session, user: User) -> Cart:
+    rows = _cart_rows(s, user)
+    if not rows:
+        return Cart(restaurant_id=None, restaurant_name=None, items=[], item_count=0, subtotal=0, delivery_fee=0,
+                    total=0, eta_minutes=None, warnings=[])
+    r = rows[0].dish.restaurant
+    lines = [CartLine(dish_id=c.dish.id, name=c.dish.name, unit_price=c.dish.price, quantity=c.quantity,
+                      line_total=c.dish.price * c.quantity, spice_level=c.dish.spice_level,
+                      veg_type=c.dish.veg_type) for c in rows]
+    subtotal = sum(l.line_total for l in lines)
+    ulat, ulng = user_point(user)
+    eta = max(c.dish.prep_minutes for c in rows) + travel_minutes(haversine_km(r.lat, r.lng, ulat, ulng))
+    warnings = []
+    if not r.is_open:
+        warnings.append(f"{r.name} is closed and cannot take orders.")
+    for c in rows:
+        reason = G.dish_block_reason(user, c.dish)
+        if reason:
+            warnings.append(f"Unsafe item will be refused at checkout: {reason}")
+    if subtotal > HIGH_VALUE_THRESHOLD:
+        warnings.append(f"Total ₹{subtotal} is above ₹{HIGH_VALUE_THRESHOLD}: needs a second explicit confirmation.")
+    if user.budget and subtotal > user.budget:
+        warnings.append(f"Total ₹{subtotal} is above your default budget of ₹{user.budget}.")
+    return Cart(restaurant_id=r.id, restaurant_name=r.name, items=lines, item_count=sum(l.quantity for l in lines),
+                subtotal=subtotal, delivery_fee=0, total=subtotal, eta_minutes=eta, warnings=warnings)
+
+
+def _check_dish_allowed(user: User, dish: Dish) -> None:
+    if not dish.restaurant.is_open:
+        raise CommerceError("RESTAURANT_CLOSED", f"{dish.restaurant.name} ({dish.restaurant.id}) is closed and "
+                                                 f"cannot take orders.")
+    reason = G.diet_violation(user.diet, dish)
+    if reason:
+        raise CommerceError("DIET_VIOLATION", reason)
+    reason = G.allergen_violation(user.allergens, dish)
+    if reason:
+        raise CommerceError("ALLERGEN_VIOLATION", reason)
+
+
+def add_to_cart(s: Session, user: User, dish_id: str, quantity: int = 1, replace_cart: bool = False) -> CartUpdate:
+    dish = s.get(Dish, (dish_id or "").strip().upper())
+    if dish is None:
+        raise CommerceError("DISH_NOT_FOUND", f"No dish with id {dish_id!r}")
+    if quantity < 1 or quantity > MAX_QTY_PER_ITEM:
+        raise CommerceError("BAD_QUANTITY", f"quantity must be between 1 and {MAX_QTY_PER_ITEM}")
+    _check_dish_allowed(user, dish)
+    rows = _cart_rows(s, user)
+    if rows and rows[0].dish.restaurant_id != dish.restaurant_id:
+        if not replace_cart:
+            raise CommerceError("DIFFERENT_RESTAURANT",
+                                f"Cart has items from {rows[0].dish.restaurant.name}. A cart holds one restaurant; "
+                                f"call add_to_cart with replace_cart=true to empty it and start over.")
+        s.execute(delete(CartItem).where(CartItem.user_id == user.id))
+        rows = []
+    existing = next((c for c in rows if c.dish_id == dish.id), None)
+    if existing:
+        if existing.quantity + quantity > MAX_QTY_PER_ITEM:
+            raise CommerceError("BAD_QUANTITY", f"At most {MAX_QTY_PER_ITEM} of one dish")
+        existing.quantity += quantity
+    else:
+        s.add(CartItem(user_id=user.id, dish_id=dish.id, quantity=quantity))
+    s.flush()
+    return CartUpdate(message=f"Added {quantity} x {dish.name}", cart=view_cart(s, user))
+
+
+def update_cart_item(s: Session, user: User, dish_id: str, quantity: int) -> CartUpdate:
+    row = s.scalar(select(CartItem).where(CartItem.user_id == user.id,
+                                          CartItem.dish_id == (dish_id or "").strip().upper()))
+    if row is None:
+        raise CommerceError("NOT_IN_CART", f"{dish_id} is not in the cart")
+    if quantity < 0 or quantity > MAX_QTY_PER_ITEM:
+        raise CommerceError("BAD_QUANTITY", f"quantity must be between 0 and {MAX_QTY_PER_ITEM}")
+    name = row.dish.name
+    if quantity == 0:
+        s.delete(row)
+        msg = f"Removed {name}"
+    else:
+        _check_dish_allowed(user, row.dish)
+        row.quantity = quantity
+        msg = f"{name} quantity set to {quantity}"
+    s.flush()
+    return CartUpdate(message=msg, cart=view_cart(s, user))
+
+
+def clear_cart(s: Session, user: User) -> CartUpdate:
+    s.execute(delete(CartItem).where(CartItem.user_id == user.id))
+    s.flush()
+    return CartUpdate(message="Cart cleared", cart=view_cart(s, user))
+
+
+# ---------------------------------------------------------------- checkout
+def _fingerprint(user: User, rows: list[CartItem]) -> str:
+    body = f"{user.id}|{user.address}|" + ",".join(f"{c.dish_id}x{c.quantity}" for c in sorted(rows, key=lambda c: c.dish_id))
+    return hashlib.sha256(body.encode()).hexdigest()
+
+
+def _validate_cart_for_checkout(user: User, rows: list[CartItem]) -> None:
+    if not rows:
+        raise CommerceError("CART_EMPTY", "The cart is empty")
+    for c in rows:
+        _check_dish_allowed(user, c.dish)
+
+
+def preview_order(s: Session, user: User) -> OrderPreview:
+    rows = _cart_rows(s, user)
+    _validate_cart_for_checkout(user, rows)
+    cart = view_cart(s, user)
+    reasons = []
+    if cart.total > HIGH_VALUE_THRESHOLD:
+        reasons.append(f"total ₹{cart.total} is above ₹{HIGH_VALUE_THRESHOLD}")
+    if user.budget and cart.total > user.budget:
+        reasons.append(f"total ₹{cart.total} is above the user's budget of ₹{user.budget}")
+    now = _now()
+    conf = Confirmation(id="cnf_" + secrets.token_urlsafe(12), user_id=user.id, cart_fingerprint=_fingerprint(user, rows),
+                        total=cart.total, requires_extra_ack=bool(reasons), created_at=now,
+                        expires_at=now + timedelta(seconds=CONFIRMATION_TTL_SECONDS))
+    s.add(conf)
+    s.flush()
+    instr = ("Show this preview to the user and wait for an explicit yes before calling place_order with this "
+             "confirmation_id.")
+    if reasons:
+        instr += (" Because " + " and ".join(reasons) + ", ask the user to confirm a SECOND time, then call "
+                  "place_order with acknowledge_high_value=true.")
+    return OrderPreview(confirmation_id=conf.id, expires_at=conf.expires_at, expires_in_seconds=CONFIRMATION_TTL_SECONDS,
+                        cart=cart, deliver_to=user.address or f"{user.city} (no street address on profile)",
+                        requires_extra_confirmation=bool(reasons), extra_confirmation_reasons=reasons,
+                        instructions=instr)
+
+
+def place_order(s: Session, user: User, confirmation_id: str, acknowledge_high_value: bool = False) -> OrderOut:
+    conf = s.get(Confirmation, (confirmation_id or "").strip())
+    # Same error for "doesn't exist" and "someone else's": no probing of other users' ids.
+    if conf is None or conf.user_id != user.id:
+        raise CommerceError("INVALID_CONFIRMATION", "Unknown confirmation_id. Call preview_order first and show the "
+                                                    "preview to the user.")
+    if conf.used_at is not None:
+        raise CommerceError("CONFIRMATION_USED", "This confirmation_id was already used. Call preview_order again.")
+    if _aware(conf.expires_at) < _now():
+        raise CommerceError("CONFIRMATION_EXPIRED", "This confirmation_id has expired. Call preview_order again "
+                                                    "and re-confirm with the user.")
+    rows = _cart_rows(s, user)
+    _validate_cart_for_checkout(user, rows)
+    if _fingerprint(user, rows) != conf.cart_fingerprint:
+        raise CommerceError("CART_CHANGED", "The cart changed after the preview. Call preview_order again and "
+                                            "re-confirm with the user.")
+    if conf.requires_extra_ack and not acknowledge_high_value:
+        raise CommerceError("SECOND_CONFIRMATION_REQUIRED",
+                            f"Total ₹{conf.total} needs a second explicit confirmation from the user (above "
+                            f"₹{HIGH_VALUE_THRESHOLD} or above budget). Ask again, then pass acknowledge_high_value=true.")
+    cart = view_cart(s, user)
+    r = rows[0].dish.restaurant
+    now = _now()
+    order = Order(id="ORD-" + secrets.token_hex(4).upper(), user_id=user.id, restaurant_id=r.id,
+                  confirmation_id=conf.id, status="PLACED", subtotal=cart.subtotal, delivery_fee=cart.delivery_fee,
+                  total=cart.total, eta_minutes=cart.eta_minutes or 0,
+                  address=user.address or f"{user.city} (no street address on profile)", placed_at=now, updated_at=now)
+    order.items = [OrderItem(dish_id=c.dish.id, name=c.dish.name, unit_price=c.dish.price, quantity=c.quantity)
+                   for c in rows]
+    order.events = [OrderEvent(status="PLACED", at=now)]
+    conf.used_at = now
+    s.add(order)
+    s.execute(delete(CartItem).where(CartItem.user_id == user.id))
+    s.flush()
+    return _order_out(order, message=f"Order {order.id} placed with {r.name}. ETA ~{order.eta_minutes} min.")
+
+
+# ---------------------------------------------------------------- order lifecycle
+def advance_order(order: Order, now: datetime | None = None) -> bool:
+    """Order-status simulator: move through LIFECYCLE, one stage every SIM_STAGE_SECONDS.
+    Deterministic from placed_at, so it is correct whether driven by the background loop or on read."""
+    if order.status in ("CANCELLED", "DELIVERED"):
+        return False
+    now = now or _now()
+    placed = _aware(order.placed_at)
+    target_idx = min(int((now - placed).total_seconds() // SIM_STAGE_SECONDS), len(LIFECYCLE) - 1)
+    cur_idx = LIFECYCLE.index(order.status)
+    if target_idx <= cur_idx:
+        return False
+    for i in range(cur_idx + 1, target_idx + 1):
+        order.events.append(OrderEvent(status=LIFECYCLE[i], at=placed + timedelta(seconds=i * SIM_STAGE_SECONDS)))
+    order.status = LIFECYCLE[target_idx]
+    order.updated_at = now
+    return True
+
+
+def _order_out(order: Order, message: str = "") -> OrderOut:
+    placed = _aware(order.placed_at)
+    return OrderOut(order_id=order.id, status=order.status, restaurant_id=order.restaurant_id,
+                    restaurant_name=order.restaurant.name if order.restaurant else order.restaurant_id,
+                    items=[OrderLine(dish_id=i.dish_id, name=i.name, unit_price=i.unit_price, quantity=i.quantity)
+                           for i in order.items],
+                    subtotal=order.subtotal, delivery_fee=order.delivery_fee, total=order.total,
+                    deliver_to=order.address, eta_minutes=order.eta_minutes, placed_at=placed,
+                    estimated_delivery_at=placed + timedelta(minutes=order.eta_minutes),
+                    timeline=[TimelineEvent(status=e.status, at=_aware(e.at)) for e in order.events],
+                    can_cancel=order.status in CANCELLABLE, message=message)
+
+
+def _get_order(s: Session, user: User, order_id: str) -> Order:
+    order = s.scalar(select(Order).where(Order.id == (order_id or "").strip().upper(), Order.user_id == user.id)
+                     .options(selectinload(Order.items), selectinload(Order.events), selectinload(Order.restaurant)))
+    if order is None:
+        raise CommerceError("ORDER_NOT_FOUND", f"No order {order_id!r} for this user")
+    return order
+
+
+def track_order(s: Session, user: User, order_id: str | None = None) -> OrderOut:
+    if not order_id:
+        latest = s.scalar(select(Order.id).where(Order.user_id == user.id).order_by(Order.placed_at.desc()))
+        if latest is None:
+            raise CommerceError("ORDER_NOT_FOUND", "This user has no orders yet")
+        order_id = latest
+    order = _get_order(s, user, order_id)
+    advance_order(order)
+    s.flush()
+    return _order_out(order)
+
+
+def cancel_order(s: Session, user: User, order_id: str) -> OrderOut:
+    order = _get_order(s, user, order_id)
+    advance_order(order)
+    if order.status not in CANCELLABLE:
+        raise CommerceError("CANNOT_CANCEL", f"Order {order.id} is {order.status} and can no longer be cancelled")
+    order.status = "CANCELLED"
+    order.updated_at = _now()
+    order.events.append(OrderEvent(status="CANCELLED", at=order.updated_at))
+    s.flush()
+    return _order_out(order, message=f"Order {order.id} cancelled.")
+
+
+def list_orders(s: Session, user: User, limit: int = 10) -> OrderList:
+    orders = list(s.scalars(select(Order).where(Order.user_id == user.id).order_by(Order.placed_at.desc()).limit(limit)
+                            .options(selectinload(Order.items), selectinload(Order.events),
+                                     selectinload(Order.restaurant))))
+    for o in orders:
+        advance_order(o)
+    s.flush()
+    return OrderList(orders=[_order_out(o) for o in orders])
+
+
+def advance_all_active(s: Session) -> list[str]:
+    """Background simulator tick. Returns ids of orders whose status changed."""
+    changed = []
+    for o in s.scalars(select(Order).where(Order.status.notin_(["DELIVERED", "CANCELLED"]))
+                       .options(selectinload(Order.events))):
+        if advance_order(o):
+            changed.append(o.id)
+    return changed
+
+
+def usual_orders(s: Session, user: User, limit: int = 3) -> list[dict]:
+    """Preference memory (G2): the user's most frequently ordered dishes."""
+    rows = s.execute(select(OrderItem.dish_id, OrderItem.name, Order.restaurant_id)
+                     .join(Order, Order.id == OrderItem.order_id)
+                     .where(Order.user_id == user.id, Order.status != "CANCELLED")).all()
+    counts: dict[tuple, int] = {}
+    for dish_id, name, rid in rows:
+        counts[(dish_id, name, rid)] = counts.get((dish_id, name, rid), 0) + 1
+    top = sorted(counts.items(), key=lambda kv: -kv[1])[:limit]
+    out = []
+    for (dish_id, name, rid), n in top:
+        r = s.get(Restaurant, rid)
+        out.append({"dish_id": dish_id, "name": name, "restaurant_id": rid,
+                    "restaurant_name": r.name if r else rid, "times_ordered": n})
+    return out

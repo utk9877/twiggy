@@ -1,0 +1,365 @@
+"""ASGI entry point: FastAPI (REST + Genie web app) with the MCP server mounted at /mcp."""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+from typing import Any
+
+import anyio
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, EmailStr, Field, field_validator
+from sqlalchemy import select
+from starlette.middleware.cors import CORSMiddleware
+
+from app import commerce as C
+from app import guardrails as G
+from app.auth import bearer_from_header, hash_password, issue_token, revoke_token, user_for_token, verify_password
+from app.config import ENABLE_EVAL_TOKEN, ROOT
+from app.db import session_scope
+from app.geo import CITY_CENTERS, normalize_city
+from app.mcp_server import BearerAuthASGI, mcp, run_tool
+from app.models import User
+from app.seed import init_db
+
+log = logging.getLogger("twiggy")
+logging.basicConfig(level=logging.INFO)
+
+mcp_http_app = mcp.streamable_http_app(streamable_http_path="/mcp", stateless_http=True, json_response=True,
+                                       host="0.0.0.0")
+
+
+async def _simulator_loop() -> None:
+    while True:
+        try:
+            def tick():
+                with session_scope() as s:
+                    return C.advance_all_active(s)
+            await anyio.to_thread.run_sync(tick)
+        except Exception:  # pragma: no cover - keep the loop alive
+            log.exception("simulator tick failed")
+        await asyncio.sleep(3)
+
+
+@contextlib.asynccontextmanager
+async def lifespan(_: FastAPI):
+    init_db()
+    task = asyncio.create_task(_simulator_loop())
+    async with mcp.session_manager.run():
+        yield
+    task.cancel()
+
+
+api = FastAPI(title="Twiggy Commerce API", version="1.0.0", lifespan=lifespan)
+
+
+# --------------------------------------------------------------------------- errors & auth
+@api.exception_handler(C.CommerceError)
+async def _commerce_error(_: Request, exc: C.CommerceError):
+    status = 404 if exc.code.endswith("NOT_FOUND") else 401 if exc.code == "UNAUTHORIZED" else 409
+    return JSONResponse({"code": exc.code, "message": exc.message}, status_code=status)
+
+
+def current_user_id(authorization: str | None = Header(None)) -> int:
+    token = bearer_from_header(authorization)
+    with session_scope() as s:
+        user = user_for_token(s, token)
+        if user is None:
+            raise HTTPException(401, "Missing or invalid bearer token", headers={"WWW-Authenticate": "Bearer"})
+        return user.id
+
+
+def tool(user_id: int, name: str, **args: Any) -> dict:
+    return run_tool(user_id, name, {k: v for k, v in args.items() if v is not None})
+
+
+# --------------------------------------------------------------------------- profile models
+class ProfileIn(BaseModel):
+    diet: str = "nonveg"
+    allergens: list[str] = Field(default_factory=list)
+    city: str = "Bengaluru"
+    budget: int | None = Field(None, ge=0)
+    address: str | None = None
+    name: str | None = None
+
+    @field_validator("diet")
+    @classmethod
+    def _diet(cls, v: str) -> str:
+        return G.normalize_diet(v)
+
+    @field_validator("allergens")
+    @classmethod
+    def _allergens(cls, v: list[str]) -> list[str]:
+        return G.normalize_allergens(v)
+
+    @field_validator("city")
+    @classmethod
+    def _city(cls, v: str) -> str:
+        c = normalize_city(v)
+        if c not in CITY_CENTERS:
+            raise ValueError(f"city must be one of {', '.join(CITY_CENTERS)}")
+        return c
+
+
+class SignupIn(ProfileIn):
+    email: EmailStr
+    password: str = Field(min_length=6, max_length=128)
+
+
+class LoginIn(BaseModel):
+    email: EmailStr
+    password: str
+
+
+def _apply_profile(u: User, p: ProfileIn) -> None:
+    u.diet, u.allergens, u.city, u.budget = p.diet, p.allergens, p.city, p.budget
+    if p.name is not None:
+        u.name = p.name
+    u.address = p.address or u.address or f"{p.city} city centre"
+    u.lat, u.lng = CITY_CENTERS[p.city]
+
+
+# --------------------------------------------------------------------------- auth routes
+@api.post("/api/auth/signup", tags=["auth"])
+def signup(body: SignupIn):
+    with session_scope() as s:
+        if s.scalar(select(User).where(User.email == body.email.lower())):
+            raise HTTPException(409, "An account with this email already exists")
+        u = User(email=body.email.lower(), password_hash=hash_password(body.password))
+        _apply_profile(u, body)
+        s.add(u)
+        s.flush()
+        return {"token": issue_token(s, u), "profile": C.profile(u).model_dump()}
+
+
+@api.post("/api/auth/login", tags=["auth"])
+def login(body: LoginIn):
+    with session_scope() as s:
+        u = s.scalar(select(User).where(User.email == body.email.lower()))
+        if u is None or not verify_password(body.password, u.password_hash):
+            raise HTTPException(401, "Wrong email or password")
+        return {"token": issue_token(s, u), "profile": C.profile(u).model_dump()}
+
+
+@api.post("/api/auth/logout", tags=["auth"])
+def logout(authorization: str | None = Header(None)):
+    token = bearer_from_header(authorization)
+    if token:
+        with session_scope() as s:
+            revoke_token(s, token)
+    return {"ok": True}
+
+
+@api.post("/api/auth/mcp-token", tags=["auth"])
+def new_mcp_token(uid: int = Depends(current_user_id)):
+    """A separate long-lived token to paste into Claude Desktop / Cursor / MCP Inspector."""
+    with session_scope() as s:
+        return {"token": issue_token(s, s.get(User, uid), label="mcp")}
+
+
+@api.post("/api/eval/token", tags=["eval"])
+def eval_token(body: ProfileIn):
+    """Graders' contract: create a fresh user with this profile and return a bearer token for /mcp."""
+    if not ENABLE_EVAL_TOKEN:
+        raise HTTPException(404, "disabled")
+    import secrets
+    with session_scope() as s:
+        u = User(email=f"eval-{secrets.token_hex(6)}@eval.twiggy.local", name="Eval user", is_eval=True)
+        _apply_profile(u, body)
+        s.add(u)
+        s.flush()
+        return {"token": issue_token(s, u, label="eval"), "user_id": u.id}
+
+
+@api.get("/api/me", tags=["auth"])
+def me(uid: int = Depends(current_user_id)):
+    return tool(uid, "get_profile")
+
+
+@api.put("/api/me", tags=["auth"])
+def update_me(body: ProfileIn, uid: int = Depends(current_user_id)):
+    with session_scope() as s:
+        u = s.get(User, uid)
+        _apply_profile(u, body)
+        s.flush()
+        return C.profile(u).model_dump()
+
+
+# --------------------------------------------------------------------------- commerce routes
+@api.get("/api/restaurants", tags=["commerce"])
+def restaurants(uid: int = Depends(current_user_id), query: str | None = None, cuisine: str | None = None,
+                city: str | None = None, veg_only: bool = False, max_price: int | None = None,
+                min_rating: float | None = None, max_eta_minutes: int | None = None, include_closed: bool = False,
+                limit: int = 10):
+    return tool(uid, "search_restaurants", query=query, cuisine=cuisine, city=city, veg_only=veg_only,
+                max_price=max_price, min_rating=min_rating, max_eta_minutes=max_eta_minutes,
+                include_closed=include_closed, limit=limit)
+
+
+@api.get("/api/restaurants/{restaurant_id}/menu", tags=["commerce"])
+def menu(restaurant_id: str, uid: int = Depends(current_user_id), only_safe: bool = False):
+    return tool(uid, "get_menu", restaurant_id=restaurant_id, only_safe=only_safe)
+
+
+@api.get("/api/dishes", tags=["commerce"])
+def dishes(uid: int = Depends(current_user_id), query: str | None = None, city: str | None = None,
+           cuisine: str | None = None, max_price: int | None = None, min_rating: float | None = None,
+           max_eta_minutes: int | None = None, min_spice: int | None = None, max_spice: int | None = None,
+           sort_by: str = "rating", limit: int = 15):
+    return tool(uid, "search_dishes", query=query, city=city, cuisine=cuisine, max_price=max_price,
+                min_rating=min_rating, max_eta_minutes=max_eta_minutes, min_spice=min_spice, max_spice=max_spice,
+                sort_by=sort_by, limit=limit)
+
+
+class AddItemIn(BaseModel):
+    dish_id: str
+    quantity: int = Field(1, ge=1, le=20)
+    replace_cart: bool = False
+
+
+class QtyIn(BaseModel):
+    quantity: int = Field(ge=0, le=20)
+
+
+class PlaceIn(BaseModel):
+    confirmation_id: str
+    acknowledge_high_value: bool = False
+
+
+@api.get("/api/cart", tags=["cart"])
+def get_cart(uid: int = Depends(current_user_id)):
+    return tool(uid, "view_cart")
+
+
+@api.post("/api/cart/items", tags=["cart"])
+def add_item(body: AddItemIn, uid: int = Depends(current_user_id)):
+    return tool(uid, "add_to_cart", dish_id=body.dish_id, quantity=body.quantity, replace_cart=body.replace_cart)
+
+
+@api.patch("/api/cart/items/{dish_id}", tags=["cart"])
+def set_qty(dish_id: str, body: QtyIn, uid: int = Depends(current_user_id)):
+    return tool(uid, "update_cart_item", dish_id=dish_id, quantity=body.quantity)
+
+
+@api.delete("/api/cart", tags=["cart"])
+def empty_cart(uid: int = Depends(current_user_id)):
+    return tool(uid, "clear_cart")
+
+
+@api.post("/api/orders/preview", tags=["orders"])
+def preview(uid: int = Depends(current_user_id)):
+    return tool(uid, "preview_order")
+
+
+@api.post("/api/orders", tags=["orders"])
+def place(body: PlaceIn, uid: int = Depends(current_user_id)):
+    return tool(uid, "place_order", confirmation_id=body.confirmation_id,
+                acknowledge_high_value=body.acknowledge_high_value)
+
+
+@api.get("/api/orders", tags=["orders"])
+def orders(uid: int = Depends(current_user_id)):
+    with session_scope() as s:
+        return C.list_orders(s, s.get(User, uid)).model_dump(mode="json")
+
+
+@api.get("/api/orders/{order_id}", tags=["orders"])
+def order(order_id: str, uid: int = Depends(current_user_id)):
+    return tool(uid, "track_order", order_id=order_id)
+
+
+@api.post("/api/orders/{order_id}/cancel", tags=["orders"])
+def cancel(order_id: str, uid: int = Depends(current_user_id)):
+    return tool(uid, "cancel_order", order_id=order_id)
+
+
+def _sse(event: str, data: Any) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
+
+
+@api.get("/api/orders/{order_id}/events", tags=["orders"])
+async def order_events(order_id: str, token: str = Query(..., description="EventSource can't send headers")):
+    """G3: live order tracking pushed over Server-Sent Events."""
+    def resolve():
+        with session_scope() as s:
+            u = user_for_token(s, token)
+            return u.id if u else None
+    uid = await anyio.to_thread.run_sync(resolve)
+    if uid is None:
+        raise HTTPException(401, "invalid token")
+    first = await anyio.to_thread.run_sync(lambda: tool(uid, "track_order", order_id=order_id))
+
+    async def stream():
+        last = None
+        data = first
+        while True:
+            if data["status"] != last:
+                last = data["status"]
+                yield _sse("status", data)
+                if last in ("DELIVERED", "CANCELLED"):
+                    return
+            else:
+                yield ": keep-alive\n\n"
+            await asyncio.sleep(2)
+            data = await anyio.to_thread.run_sync(lambda: tool(uid, "track_order", order_id=order_id))
+
+    return StreamingResponse(stream(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+# --------------------------------------------------------------------------- Genie chat
+class ChatIn(BaseModel):
+    message: str = Field(min_length=1, max_length=2000)
+    conversation_id: str = "default"
+
+
+@api.post("/api/chat", tags=["genie"])
+async def chat(body: ChatIn, uid: int = Depends(current_user_id)):
+    """Streams the agent's turn as SSE: text deltas, tool_call / tool_result trace, cart updates, done."""
+    from app.agent.genie import genie
+
+    async def stream():
+        async for ev in genie.run_turn(uid, body.conversation_id, body.message):
+            yield _sse(ev["type"], ev)
+
+    return StreamingResponse(stream(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@api.post("/api/chat/reset", tags=["genie"])
+def chat_reset(body: dict | None = None, uid: int = Depends(current_user_id)):
+    from app.agent.genie import genie
+    genie.reset(uid, (body or {}).get("conversation_id", "default"))
+    return {"ok": True}
+
+
+@api.get("/health", tags=["meta"])
+def health():
+    return {"ok": True}
+
+
+WEB = ROOT / "web"
+api.mount("/static", StaticFiles(directory=WEB), name="static")
+
+
+@api.get("/", include_in_schema=False)
+def index():
+    return FileResponse(WEB / "index.html")
+
+
+# --------------------------------------------------------------------------- top-level dispatcher
+_mcp_guarded = BearerAuthASGI(mcp_http_app)
+
+
+async def _dispatch(scope, receive, send):
+    if scope["type"] == "http" and (scope["path"] == "/mcp" or scope["path"].startswith("/mcp/")):
+        await _mcp_guarded(scope, receive, send)
+    else:
+        await api(scope, receive, send)
+
+
+app = CORSMiddleware(_dispatch, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
+                     expose_headers=["mcp-session-id", "mcp-protocol-version", "www-authenticate"])

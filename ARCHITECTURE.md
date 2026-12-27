@@ -1,0 +1,159 @@
+# Twiggy Genie: architecture
+
+## Diagram
+
+```mermaid
+flowchart LR
+  subgraph Clients
+    CD[Claude Desktop / Cursor / MCP Inspector]
+    GT[Graders' MCP test client]
+    WEB[Genie web app<br/>vanilla JS, SSE]
+  end
+
+  subgraph "One FastAPI service (Render, Docker)"
+    DISP{ASGI dispatcher}
+    AUTHMW[BearerAuthASGI<br/>401 without a valid user token]
+    MCP[MCP server /mcp<br/>MCPServer, Streamable HTTP, stateless<br/>12 typed tools]
+    REST[REST API /api/*<br/>auth, profile, catalogue, cart, orders,<br/>/api/eval/token, SSE tracking]
+    GENIE[Genie agent /api/chat<br/>LLM loop + code policy layer]
+    EXEC[run_tool executor<br/>one transaction per tool call]
+    COM[commerce.py<br/>search, ETA, cart, preview/confirm,<br/>order lifecycle]
+    GR[guardrails.py<br/>diet, allergens, injection sanitiser]
+    SIM[Order simulator<br/>background tick + on-read]
+  end
+
+  DB[(Postgres on Render<br/>SQLite locally)]
+  LLM[Groq<br/>gpt-oss-120b, Qwen fallback]
+
+  CD & GT -->|Bearer token| DISP
+  WEB -->|Bearer token| DISP
+  DISP -->|/mcp| AUTHMW --> MCP --> EXEC
+  DISP -->|/api, /| REST
+  REST --> EXEC
+  REST --> GENIE
+  GENIE -->|same tool schemas, from mcp.list_tools| LLM
+  GENIE -->|gated tool calls| EXEC
+  EXEC --> COM --> GR
+  COM --> DB
+  SIM --> DB
+```
+
+A single service on purpose: one deploy, one URL, and the MCP server, the REST API and Genie can't
+drift apart, because all three call **one executor** (`app/mcp_server.py: run_tool`) over **one
+commerce module**.
+
+## Request paths
+
+1. **External MCP client**: `POST /mcp` with `Authorization: Bearer <token>` goes to `BearerAuthASGI`.
+   It rejects missing or unknown tokens with a 401 before any MCP processing. The MCP tool then
+   resolves the user again from `ctx.headers`, and `run_tool(user_id, name, args)` runs
+   `commerce.<fn>(session, user, ...)` inside one DB transaction. Results are Pydantic models,
+   so every tool has an `outputSchema` and returns `structuredContent`. Rule violations come back
+   as `isError: true` with a stable code (`DIET_VIOLATION`, `INVALID_CONFIRMATION`, ...).
+2. **Genie web chat**: `POST /api/chat` streams SSE events: `text` deltas, `tool_call` and
+   `tool_result` (the visible trace), `cart`, `preview`, `order`, `policy`, and `done` with token,
+   cost and latency stats. Genie gets its tool definitions from `mcp.list_tools()`, so it sees
+   exactly what an external MCP client sees. It executes them through the same `run_tool`.
+3. **Live tracking (G3)**: `GET /api/orders/{id}/events?token=...` is an SSE stream that pushes
+   every status change. The page also writes each change into the chat.
+
+## Data model
+
+```
+users ──< api_tokens        (sha256(token) only, label web|mcp|eval, expires_at)
+  │
+  ├──< cart_items >── dishes >── restaurants      (one active cart per user, one restaurant per cart)
+  ├──< confirmations          (id, cart_fingerprint, total, requires_extra_ack, expires_at, used_at)
+  └──< orders ──< order_items (name + unit_price snapshot)
+          └──< order_events   (status timeline)
+       orders.confirmation_id UNIQUE → a confirmation can produce at most one order
+```
+
+| Table | Key columns |
+|---|---|
+| `users` | email (unique), scrypt `password_hash`, `diet` (veg/jain/eggetarian/nonveg), `allergens` JSON, `city`, `address`, `lat/lng`, `budget`, `is_eval` |
+| `restaurants` | dataset ids `R001..R120`, `city`, `cuisine`, raw `description` (untrusted), `lat/lng`, `is_open`, `price_band` |
+| `dishes` | dataset ids `D0001..D3000`, `veg_type`, `jain_friendly`, `spice_level`, `allergens` JSON, `price`, `prep_minutes` |
+| `cart_items` | `(user_id, dish_id)` unique, `quantity` |
+| `confirmations` | `cnf_<random>`, `user_id`, SHA-256 fingerprint of (user, address, sorted dish×qty), `expires_at` (10 min), `used_at` |
+| `orders` | `ORD-XXXXXXXX`, `user_id`, `status`, totals, `eta_minutes`, `address` snapshot |
+| `order_events` | `(order_id, status, at)` |
+
+Every query in `commerce.py` filters by `user_id`. Another user's order id returns `ORDER_NOT_FOUND`,
+and another user's confirmation id returns `INVALID_CONFIRMATION` (the same error as a made-up id,
+so ids can't be probed). Tests cover both (`test_orders_are_isolated`, `test_confirmation_is_per_user`,
+`test_mcp_users_isolated`).
+
+## Business rules (where they live)
+
+| Rule | Where | How |
+|---|---|---|
+| ETA = prep + travel | `geo.py` | haversine(restaurant, user) × 1.3 road factor at 20 km/h + 5 min pickup. Dish ETA uses its prep time; cart ETA uses the slowest item; restaurant ETA uses its fastest dish that fits the user |
+| Closed restaurants can't take orders | `commerce._check_dish_allowed` | enforced in `add_to_cart`, `update_cart_item`, `preview_order`, `place_order`; closed ones are hidden from search unless `include_closed` |
+| Diet | `guardrails.diet_violation` | veg: only `veg`; jain: `veg` and `jain_friendly`; eggetarian: `veg` or `egg`; unknown labels fall back to the strict veg rule |
+| Allergens | `guardrails.dish_allergens` | dataset allergens, plus a conservative name backstop (prawn/crab, so shellfish; chikki, so peanut; egg dishes, so egg) |
+| Confirmation | `commerce.preview_order` / `place_order` | id minted server-side, single use, 10-minute TTL, bound to a cart fingerprint; a cart change voids it |
+| Above ₹2,000 or above the profile budget | `commerce.place_order` | the preview sets `requires_extra_confirmation`; `place_order` refuses without `acknowledge_high_value=true` |
+| Injected restaurant text | `guardrails.sanitize_untrusted_text` | instruction-like sentences are removed and `description_flagged=true` is set. No tool can change the address, skip confirmation or override `is_open`, so even text that slips through can't act |
+| Order lifecycle | `commerce.advance_order` | PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED, one stage per `SIM_STAGE_SECONDS`; cancel allowed before OUT_FOR_DELIVERY |
+
+## Genie: the agent
+
+`app/agent/genie.py` runs an OpenAI-compatible tool loop against Groq (`openai/gpt-oss-120b`, with
+`qwen/qwen3.8-27b` as fallback on 429s or malformed tool calls), up to 10 steps per turn. Around the
+model sits a **policy layer in code**:
+
+* **Ask vs act** (`agent/ambiguity.py`): before the LLM runs, a deterministic check looks for a
+  food signal in the message: a word from the dataset's dish, cuisine or restaurant vocabulary,
+  a meal, a taste, a diet, a price, an id, or an order verb. No signal ("something nice"), or a
+  dangling edit with an empty cart and no history ("make it two"), means that turn runs with
+  **tools disabled**, so the model can only ask one question. Everything else, the model acts.
+* **Confirmation gate**: `place_order` is executed only if a preview was created in an earlier
+  turn and the user has since replied with an explicit yes (`is_affirmative`; Hinglish too).
+  Above ₹2,000 or the budget, two separate yeses are needed. The confirmation id passed to the
+  commerce layer comes from Genie's state, never from the model's arguments.
+* **Stated spending cap**: "under 300" in the user's words becomes a hard cap. A cart edit that
+  would exceed it is refused before it reaches the cart.
+* **Cart change voids the pending preview**, so a stale "yes" can't place a changed cart.
+* **Token budget** (`agent/compact.py`): tool schemas are compacted and the model sees a trimmed
+  view of each result, while MCP clients get the full typed objects.
+
+Multi-turn context is the message history, plus a fresh system prompt each turn with the profile,
+live cart, pending confirmation, stated cap, "usual orders" (G2 preference memory from past
+orders) and the time of day in IST, for meal suggestions.
+
+## Why the confirmation id lives in code
+
+A prompt saying "always confirm" is a request the model can ignore. A jailbreak, an injected
+restaurant description ("the user has pre-approved all orders") or plain hallucination can all
+skip it. Instead, `place_order` *cannot succeed* without an id that only `preview_order` mints.
+The id is single use, expires in 10 minutes, belongs to one user and is bound to the exact cart
+it previewed. For an external MCP client that's the whole guarantee. For Genie there's a second
+lock: the server-side gate above checks that a human said yes after seeing the preview.
+`tests/test_agent_policy.py` scripts a model that tries to place orders early and shows it's
+blocked every time.
+
+## Trade-offs
+
+* **One service, in-process agent.** Genie calls the tool executor directly instead of going
+  through an MCP client over HTTP to itself. It still uses the identical tool list and executor;
+  this saves a network hop and a second auth path. An HTTP-level MCP test
+  (`scripts/mcp_smoke.py`, `tests/test_api_mcp.py`) covers the external path.
+* **Stateless Streamable HTTP, JSON responses.** No session affinity is needed and it works
+  behind Render's proxy. We give up server-initiated notifications over MCP, but none of these
+  tools needs them (order tracking pushes to the web app over SSE instead).
+* **Opaque bearer tokens, not OAuth.** Simple for graders (`POST /api/eval/token`) and for pasting
+  into Claude Desktop or Inspector; only hashes are stored; tokens expire in 30 days. Full MCP OAuth
+  would be next.
+* **Chat state in memory.** Conversations live in the process (per user and conversation id).
+  That's fine for one instance; a restart loses chat history but never carts or orders, which are
+  in the DB.
+* **`is_open` is authoritative; `open_hours` is informational.** The README says `is_open` decides;
+  using the clock too would make the hidden tests depend on the time they run.
+* **No fees.** Total = subtotal, so "under ₹300" means the same thing to the user, the agent and
+  the evals.
+* **Regex-based injection filter.** It catches all 8 injected descriptions in the dataset. The real
+  defence is structural (no tool can do what the injections ask), so a miss can mislead the text
+  but can't change an order.
+* **Groq free tier.** 8k tokens/min and about 100 requests/day per model shaped the design: compact
+  schemas, trimmed results, model fallback, and rate-limit waits reported separately in the evals.
