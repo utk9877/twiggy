@@ -87,3 +87,19 @@ def test_signup_login_and_rest(client):
     assert all(r["cuisine"] == "Chinese" and r["city"] == "Mumbai" for r in rs["restaurants"])
     client.post("/api/auth/logout", headers=h)
     assert client.get("/api/me", headers=h).status_code == 401
+
+
+def test_voice_transcribe_requires_auth_and_audio(client):
+    assert client.post("/api/voice/transcribe", content=b"x").status_code == 401
+    tok = token(client)
+    r = client.post("/api/voice/transcribe", content=b"", headers={"authorization": f"Bearer {tok}"})
+    assert r.status_code == 400
+
+
+def test_whisper_hallucinations_are_dropped():
+    from types import SimpleNamespace as NS
+    from app.main import _clean_transcript
+    assert _clean_transcript(NS(segments=[{"text": "Altyazı M.K.", "no_speech_prob": 0.1, "avg_logprob": -0.2}])) == ""
+    assert _clean_transcript(NS(segments=[{"text": "paneer biryani", "no_speech_prob": 0.9, "avg_logprob": -0.2}])) == ""
+    assert _clean_transcript(NS(segments=[{"text": " paneer biryani", "no_speech_prob": 0.05,
+                                           "avg_logprob": -0.3}])) == "paneer biryani"

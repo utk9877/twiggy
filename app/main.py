@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 from typing import Any
 
 import anyio
@@ -340,6 +341,55 @@ def chat_reset(body: dict | None = None, uid: int = Depends(current_user_id)):
 @api.get("/health", tags=["meta"])
 def health():
     return {"ok": True}
+
+
+# --------------------------------------------------------------------------- voice input (bonus)
+_STT_PROMPT = ("Food order in English or Hinglish, written in Roman script. Words like biryani, paneer, dosa, "
+               "idli, momos, meetha, kuch, bhejo, chahiye, haan, nahi, rupees.")
+
+
+@api.post("/api/voice/transcribe", tags=["genie"])
+async def transcribe(request: Request, uid: int = Depends(current_user_id)):
+    """Speech to text for the mic button (Groq Whisper). The browser records audio and posts the raw bytes,
+    so voice works in every browser, including ones without the Web Speech API (Brave, Firefox)."""
+    from app.config import GROQ_API_KEY, GROQ_BASE_URL
+    from openai import AsyncOpenAI, APIError
+    audio = await request.body()
+    if not audio:
+        raise HTTPException(400, "No audio received")
+    if len(audio) > 5_000_000:
+        raise HTTPException(413, "Recording too long (max ~1 minute)")
+    if not GROQ_API_KEY:
+        raise HTTPException(503, "Voice input needs GROQ_API_KEY on the server")
+    ctype = (request.headers.get("content-type") or "audio/webm").split(";")[0]
+    ext = {"audio/webm": "webm", "audio/ogg": "ogg", "audio/mp4": "mp4", "audio/mpeg": "mp3", "audio/wav": "wav",
+           "audio/x-wav": "wav"}.get(ctype, "webm")
+    client = AsyncOpenAI(api_key=GROQ_API_KEY, base_url=GROQ_BASE_URL, max_retries=1, timeout=30)
+    try:
+        r = await client.audio.transcriptions.create(model="whisper-large-v3-turbo", file=(f"speech.{ext}", audio, ctype),
+                                                     language="en", prompt=_STT_PROMPT, temperature=0,
+                                                     response_format="verbose_json")
+    except APIError as e:
+        log.warning("transcription failed: %s", e)
+        raise HTTPException(502, "Couldn't transcribe that. Please try again or type your message.")
+    return {"text": _clean_transcript(r)}
+
+
+_HALLUCINATIONS = re.compile(r"altyaz|subtitle|thanks? (you )?for watching|amara\.org|please subscribe|♪", re.I)
+
+
+def _clean_transcript(r) -> str:
+    """Whisper invents text from silence ('Altyazı M.K.', 'Thanks for watching'). Drop segments it marks as
+    probably-not-speech or low confidence, and known hallucinations."""
+    segs = getattr(r, "segments", None) or []
+    get = lambda s, k: s.get(k) if isinstance(s, dict) else getattr(s, k, None)
+    if segs:
+        text = " ".join((get(s, "text") or "").strip() for s in segs
+                        if (get(s, "no_speech_prob") or 0) < 0.6 and (get(s, "avg_logprob") or 0) > -1.0)
+    else:
+        text = getattr(r, "text", "") or ""
+    text = text.strip()
+    return "" if _HALLUCINATIONS.search(text) else text
 
 
 # --------------------------------------------------------------------------- group orders (shared link)

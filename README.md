@@ -130,7 +130,7 @@ Refusal codes: `DIET_VIOLATION`, `ALLERGEN_VIOLATION`, `RESTAURANT_CLOSED`, `INV
 `GET /api/restaurants/{id}/menu` · `GET /api/dishes` · `GET /api/cart` · `POST /api/cart/items` ·
 `PATCH /api/cart/items/{dish_id}` · `DELETE /api/cart` · `POST /api/orders/preview` ·
 `POST /api/orders` · `GET /api/orders` · `GET /api/orders/{id}` · `POST /api/orders/{id}/cancel` ·
-`GET /api/orders/{id}/events` (SSE) · `POST /api/chat` (SSE) · `POST /api/chat/reset` · `GET /health`.
+`GET /api/orders/{id}/events` (SSE) · `POST /api/chat` (SSE) · `POST /api/voice/transcribe` (raw audio) · `POST /api/chat/reset` · `GET /health`.
 Group orders: `POST /api/groups` · `GET /api/groups/mine` · `POST /api/groups/mine/close` (host) ·
 `GET /api/groups/{code}` · `GET /api/groups/{code}/menu` · `POST /api/groups/{code}/items` (anyone with the
 link) · friend page at `/g/{code}`.
@@ -151,7 +151,7 @@ Interactive docs at `/docs`.
 | G1 | Streaming replies with a readable tool-call trace | ✅ SSE; each call is an expandable chip (ok / refused / blocked by policy) |
 | G2 | Preference memory from past orders | ✅ "usual orders" fed to Genie each turn ("your usual from …?") |
 | G3 | Live order tracking pushed into the chat | ✅ SSE `/api/orders/{id}/events`, timeline panel and chat notes |
-| Bonus | Voice ordering (speech in and out) | ✅ Web Speech API (Chrome or Edge), 🎤 and 🔈 buttons |
+| Bonus | Voice ordering (speech in and out) | ✅ 🎤 records in the page and transcribes on the server with Groq Whisper (`whisper-large-v3-turbo`, Hinglish-aware prompt), so it works in every browser including Brave and Firefox; stops by itself after a pause; silence and Whisper's known hallucinations are dropped. 🔈 reads replies aloud with the browser's speech synthesis (₹ read as rupees, markdown and emoji stripped, spoken in short chunks), and the setting is remembered |
 | Bonus | Hinglish | ✅ replies in Hinglish; Hinglish yes/no ("haan", "theek hai", "kar do") count for confirmation; "₹300 tak" caps |
 | Bonus | Time-of-day suggestions | ✅ IST meal period in the prompt and suggestion chips |
 | Bonus | Group orders: friends add items from a shared link | ✅ no account needed for friends; every dish checked against the host's diet and allergies (and the friend's own, optionally); only the host previews and places; started from the cart panel, by asking Genie, or with the `start_group_order` MCP tool |

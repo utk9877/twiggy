@@ -305,6 +305,7 @@ function toolLabel(name, args) {
 
 async function send(text) {
   if (state.busy || !text.trim()) return false;
+  if ("speechSynthesis" in window) speechSynthesis.cancel();
   state.busy = true; $("#send").disabled = true;
   addMsg("user", esc(text));
   const bot = addMsg("bot", '<span class="typing"></span>');
@@ -368,9 +369,7 @@ async function send(text) {
     n.classList.add("error-msg");
     if (!full) bot.remove();
   }
-  if (state.speak && full && "speechSynthesis" in window) {
-    const u = new SpeechSynthesisUtterance(full.replace(/[*`#]/g, "")); u.lang = "en-IN"; speechSynthesis.speak(u);
-  }
+  if (state.speak && full) speakText(full);
   state.busy = false; $("#send").disabled = false; $("#chat-input").focus();
   return !errorText;
 }
@@ -506,16 +505,115 @@ $("#new-chat").onclick = async () => {
 };
 
 // ------------------------------------------------------------------ voice (bonus): speech in + out
-const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-if (!SR) $("#mic").title = "Voice input needs Chrome or Edge";
-$("#mic").onclick = () => {
-  if (!SR) return alert("Voice input needs Chrome or Edge.");
-  const r = new SR(); r.lang = "en-IN"; r.interimResults = true;
-  $("#mic").classList.add("on");
-  r.onresult = (e) => { const t = [...e.results].map((x) => x[0].transcript).join(""); $("#chat-input").value = t; if (e.results[e.results.length - 1].isFinal) { $("#chat-input").value = ""; send(t); } };
-  r.onend = () => $("#mic").classList.remove("on");
-  r.start();
+// Speech in: record in the page (MediaRecorder) and transcribe on the server (Groq Whisper), so the mic works in
+// every browser, including Brave and Firefox, which have no working Web Speech recognition.
+const voice = { rec: null, stream: null, chunks: [], timer: null, ctx: null };
+function micState(s) {
+  const b = $("#mic"), i = $("#chat-input");
+  b.classList.toggle("rec", s === "rec"); b.classList.toggle("on", s === "busy");
+  b.setAttribute("aria-pressed", s === "rec" ? "true" : "false");
+  i.placeholder = s === "rec" ? "Listening… tap the mic again when you're done" : s === "busy" ? "Transcribing…" : i.dataset.ph;
+}
+function stopRecording() {
+  clearInterval(voice.timer); voice.timer = null;
+  if (voice.rec && voice.rec.state === "recording") voice.rec.stop();
+}
+$("#mic").onclick = async () => {
+  if (voice.rec && voice.rec.state === "recording") return stopRecording();
+  if (state.busy) return;
+  if (!navigator.mediaDevices || !window.MediaRecorder) {
+    systemNote("Voice input isn't supported in this browser. Please type your order.").classList.add("error-msg"); return;
+  }
+  try { voice.stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+  catch (e) {
+    systemNote(e.name === "NotAllowedError"
+      ? "Microphone access is blocked. Allow it from the icon in the address bar (site settings), then tap the mic again."
+      : `Couldn't open the microphone (${esc(e.message || e.name)}).`).classList.add("error-msg");
+    return;
+  }
+  const type = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg"].find((m) => MediaRecorder.isTypeSupported(m)) || "";
+  voice.chunks = [];
+  voice.rec = new MediaRecorder(voice.stream, type ? { mimeType: type } : {});
+  voice.rec.ondataavailable = (e) => e.data.size && voice.chunks.push(e.data);
+  voice.rec.onstop = transcribe;
+  voice.rec.start();
+  if ("speechSynthesis" in window) speechSynthesis.cancel();
+  micState("rec");
+  // stop by itself after ~1.5 s of silence once you've spoken, or after 20 s
+  const started = Date.now();
+  let quietSince = Date.now();
+  voice.spoke = false;
+  try {
+    voice.ctx = new (window.AudioContext || window.webkitAudioContext)();
+    await voice.ctx.resume().catch(() => {});
+    // If the browser keeps the audio graph paused we can't measure levels: don't discard speech, just use the
+    // 20 s limit and the second tap.
+    if (voice.ctx.state !== "running") voice.spoke = true;
+    const an = voice.ctx.createAnalyser(); an.fftSize = 1024;
+    voice.ctx.createMediaStreamSource(voice.stream).connect(an);
+    const buf = new Float32Array(an.fftSize);
+    voice.timer = setInterval(() => {
+      an.getFloatTimeDomainData(buf);
+      const rms = Math.sqrt(buf.reduce((s, x) => s + x * x, 0) / buf.length);
+      if (rms > 0.02) { voice.spoke = true; quietSince = Date.now(); }
+      if ((voice.spoke && Date.now() - quietSince > 1500) || Date.now() - started > 20000) stopRecording();
+    }, 100);
+  } catch { voice.spoke = true; voice.timer = setInterval(() => { if (Date.now() - started > 20000) stopRecording(); }, 500); }
 };
-$("#speak").onclick = () => { state.speak = !state.speak; $("#speak").classList.toggle("on", state.speak); if (!state.speak && "speechSynthesis" in window) speechSynthesis.cancel(); };
+async function transcribe() {
+  voice.stream && voice.stream.getTracks().forEach((t) => t.stop());
+  voice.ctx && voice.ctx.close().catch(() => {});
+  const blob = new Blob(voice.chunks, { type: (voice.rec && voice.rec.mimeType) || "audio/webm" });
+  voice.rec = null;
+  if (blob.size < 2000) { micState("idle"); return; }   // a tap with no speech
+  if (!voice.spoke) { micState("idle"); systemNote("I couldn't hear anything. Check the microphone and try again."); return; }
+  micState("busy");
+  try {
+    const res = await fetch("/api/voice/transcribe", { method: "POST", body: blob,
+      headers: { "content-type": blob.type.split(";")[0], authorization: `Bearer ${state.token}` } });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || res.statusText);
+    micState("idle");
+    const text = (data.text || "").trim();
+    if (!text) { systemNote("I didn't catch that. Please try again."); return; }
+    send(text);
+  } catch (e) { micState("idle"); systemNote(esc(e.message)).classList.add("error-msg"); }
+}
+
+// Speech out: the browser's speech synthesis, cleaned up for listening and spoken in short chunks
+// (Chrome stops long utterances after ~15 s).
+const canSpeak = "speechSynthesis" in window;
+function pickVoice() {
+  const vs = canSpeak ? speechSynthesis.getVoices() : [];
+  return vs.find((v) => v.lang === "en-IN") || vs.find((v) => /^en[-_]GB/.test(v.lang)) || vs.find((v) => /^en/.test(v.lang)) || null;
+}
+function speakText(text) {
+  if (!canSpeak || !text) return;
+  const clean = text.split("\n").filter((l) => !/^\s*\|/.test(l)).join("\n")
+    .replace(/\p{Extended_Pictographic}/gu, "").replace(/[*_`#>]/g, "")
+    .replace(/₹\s?(\d[\d,]*)/g, "$1 rupees").replace(/\s[–—]\s/g, ", ").replace(/ × /g, " ")
+    .replace(/\bETA\b/g, "arriving in").replace(/\s+/g, " ").trim().slice(0, 900);
+  speechSynthesis.cancel();
+  const v = pickVoice();
+  for (const part of clean.match(/[^.!?]+[.!?]*/g) || [clean]) {
+    const u = new SpeechSynthesisUtterance(part.trim());
+    u.lang = v ? v.lang : "en-IN"; if (v) u.voice = v; u.rate = 1.02;
+    speechSynthesis.speak(u);
+  }
+}
+function setSpeak(on, announce) {
+  state.speak = on && canSpeak;
+  localStorage.setItem("twg_speak", state.speak ? "1" : "0");
+  const b = $("#speak");
+  b.classList.toggle("on", state.speak); b.setAttribute("aria-pressed", state.speak ? "true" : "false");
+  b.title = state.speak ? "Reading replies aloud: on (tap to turn off)" : "Read replies aloud: off (tap to turn on)";
+  if (!state.speak && canSpeak) speechSynthesis.cancel();
+  if (state.speak && announce) speakText("Voice replies on.");
+}
+if (canSpeak) { speechSynthesis.getVoices(); speechSynthesis.onvoiceschanged = () => speechSynthesis.getVoices(); }
+else { $("#speak").disabled = true; $("#speak").title = "This browser can't read text aloud"; }
+$("#speak").onclick = () => setSpeak(!state.speak, true);
+$("#chat-input").dataset.ph = $("#chat-input").placeholder;
+setSpeak(localStorage.getItem("twg_speak") === "1", false);
 
 boot();
