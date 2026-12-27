@@ -205,7 +205,8 @@ async def track_order(ctx: Context, order_id: str | None = None) -> OrderOut:
     return await _call(ctx, "track_order", OrderOut, order_id=order_id)
 
 
-@mcp.tool(description="Cancel an order that is not yet out for delivery.")
+@mcp.tool(description="Cancel an order that is not yet out for delivery. Every order carries cancel_before (the "
+                      "moment the restaurant hands it to the rider) and a cancellation_policy sentence to tell the user.")
 async def cancel_order(ctx: Context, order_id: str) -> OrderOut:
     return await _call(ctx, "cancel_order", OrderOut, order_id=order_id)
 

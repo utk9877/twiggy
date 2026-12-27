@@ -127,6 +127,7 @@ class OrderPreview(BaseModel):
         description="True when total > high-value threshold or above the user's budget: the user must confirm "
                     "a second time and place_order needs acknowledge_high_value=true")
     extra_confirmation_reasons: list[str]
+    cancellation_policy: str = Field("", description="How long after ordering the user can still cancel")
     instructions: str
 
 
@@ -157,6 +158,11 @@ class OrderOut(BaseModel):
     estimated_delivery_at: datetime
     timeline: list[TimelineEvent]
     can_cancel: bool
+    cancel_before: datetime | None = Field(
+        None, description="Cancellation deadline: when the restaurant hands the order to the rider "
+                          "(OUT_FOR_DELIVERY). Null once it has passed or the order is cancelled/delivered")
+    cancel_seconds_left: int = Field(0, description="Seconds until cancel_before (0 when it can't be cancelled)")
+    cancellation_policy: str = Field("", description="Human-readable cancel-before time (IST) to tell the user")
     message: str = ""
     other_orders: list[str] = Field(default_factory=list,
                                     description="Orders placed in the same checkout (one per extra restaurant)")

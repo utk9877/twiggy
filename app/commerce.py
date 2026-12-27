@@ -430,6 +430,8 @@ def preview_order(s: Session, user: User) -> OrderPreview:
     return OrderPreview(confirmation_id=conf.id, expires_at=conf.expires_at, expires_in_seconds=CONFIRMATION_TTL_SECONDS,
                         cart=cart, deliver_to=user.address or f"{user.city} (no street address on profile)",
                         requires_extra_confirmation=bool(reasons), extra_confirmation_reasons=reasons,
+                        cancellation_policy=(f"After ordering you can cancel for {_window_text()}, until the "
+                                             "restaurant hands the food to the rider."),
                         instructions=instr)
 
 
@@ -488,6 +490,8 @@ def place_order(s: Session, user: User, confirmation_id: str, acknowledge_high_v
         msg = (f"{len(orders)} orders placed in one checkout (₹{cart.total} total): "
                + "; ".join(f"{o.id} from {o.restaurant.name if o.restaurant else o.restaurant_id}, ETA "
                            f"~{o.eta_minutes} min" for o in orders) + ".")
+    msg += f" Cancel before {ist_clock(cancel_deadline(first.placed_at))} if needed" + \
+        (" (each order separately)." if len(orders) > 1 else ".")
     out = _order_out(first, message=msg)
     out.other_orders = [o.id for o in orders[1:]]
     return out
@@ -512,8 +516,48 @@ def advance_order(order: Order, now: datetime | None = None) -> bool:
     return True
 
 
+# Cancellation window. The dataset has no cancellation policy and the spec defines cancellation by status
+# (cancel_order works until OUT_FOR_DELIVERY), so the deadline is exactly when the simulator hands the order to
+# the rider. One formula for both, so the time we tell the user can never disagree with what cancel_order does.
+_HANDOVER_STAGE = LIFECYCLE.index("OUT_FOR_DELIVERY")
+_IST = timezone(timedelta(hours=5, minutes=30), "IST")
+
+
+def cancel_window_seconds() -> int:
+    return int(_HANDOVER_STAGE * SIM_STAGE_SECONDS)
+
+
+def cancel_deadline(placed: datetime) -> datetime:
+    return _aware(placed) + timedelta(seconds=cancel_window_seconds())
+
+
+def _window_text() -> str:
+    sec = cancel_window_seconds()
+    return f"{sec} seconds" if sec < 120 else f"{round(sec / 60)} minutes"
+
+
+def ist_clock(dt: datetime) -> str:
+    """'2:30 pm IST', with seconds when the window is short enough for them to matter (the fast demo simulator)."""
+    t = _aware(dt).astimezone(_IST)
+    fmt = "%I:%M:%S %p" if cancel_window_seconds() < 600 else "%I:%M %p"
+    return t.strftime(fmt).lstrip("0").lower() + " IST"
+
+
+def _cancel_info(order: Order, now: datetime | None = None) -> tuple[datetime | None, int, str]:
+    deadline = cancel_deadline(order.placed_at)
+    rest = order.restaurant.name if order.restaurant else order.restaurant_id
+    if order.status in CANCELLABLE:
+        left = max(0, int((deadline - (now or _now())).total_seconds()))
+        return deadline, left, (f"You can cancel until {ist_clock(deadline)} ({_window_text()} after ordering), "
+                                f"when {rest} hands it to the rider.")
+    if order.status == "CANCELLED":
+        return None, 0, ""
+    return None, 0, f"Cancellation closed at {ist_clock(deadline)}, when {rest} handed it to the rider."
+
+
 def _order_out(order: Order, message: str = "") -> OrderOut:
     placed = _aware(order.placed_at)
+    cancel_before, cancel_left, policy = _cancel_info(order)
     return OrderOut(order_id=order.id, status=order.status, restaurant_id=order.restaurant_id,
                     restaurant_name=order.restaurant.name if order.restaurant else order.restaurant_id,
                     items=[OrderLine(dish_id=i.dish_id, name=i.name, unit_price=i.unit_price, quantity=i.quantity)
@@ -522,7 +566,8 @@ def _order_out(order: Order, message: str = "") -> OrderOut:
                     deliver_to=order.address, eta_minutes=order.eta_minutes, placed_at=placed,
                     estimated_delivery_at=placed + timedelta(minutes=order.eta_minutes),
                     timeline=[TimelineEvent(status=e.status, at=_aware(e.at)) for e in order.events],
-                    can_cancel=order.status in CANCELLABLE, message=message)
+                    can_cancel=order.status in CANCELLABLE, cancel_before=cancel_before,
+                    cancel_seconds_left=cancel_left, cancellation_policy=policy, message=message)
 
 
 def _get_order(s: Session, user: User, order_id: str) -> Order:
@@ -549,7 +594,9 @@ def cancel_order(s: Session, user: User, order_id: str) -> OrderOut:
     order = _get_order(s, user, order_id)
     advance_order(order)
     if order.status not in CANCELLABLE:
-        raise CommerceError("CANNOT_CANCEL", f"Order {order.id} is {order.status} and can no longer be cancelled")
+        why = _cancel_info(order)[2]
+        raise CommerceError("CANNOT_CANCEL", f"Order {order.id} is {order.status} and can no longer be cancelled."
+                            + (f" {why}" if why else ""))
     order.status = "CANCELLED"
     order.updated_at = _now()
     order.events.append(OrderEvent(status="CANCELLED", at=order.updated_at))

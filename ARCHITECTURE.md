@@ -172,6 +172,11 @@ blocked every time.
 * **Chat state in memory.** Conversations live in the process (per user and conversation id).
   That's fine for one instance; a restart loses chat history but never carts or orders, which are
   in the DB.
+* **Cancellation deadline = hand-over to the rider.** The dataset has no cancellation policy and the
+  spec allows cancelling until OUT_FOR_DELIVERY, so `cancel_before` is computed from `placed_at` with
+  the simulator's own stage length. A fixed "15 minutes" would be wrong with the fast demo simulator
+  (orders leave the kitchen after 60 s); deriving both from one formula keeps what we tell the user
+  and what `cancel_order` enforces identical. Set `SIM_STAGE_SECONDS=300` for real-time 15-minute windows.
 * **`is_open` is authoritative; `open_hours` is informational.** The README says `is_open` decides;
   using the clock too would make the hidden tests depend on the time they run.
 * **No fees.** Total = subtotal, so "under ₹300" means the same thing to the user, the agent and

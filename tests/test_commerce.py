@@ -287,3 +287,30 @@ def test_empty_search_gives_facts_not_silence(make_user, call):
     assert "Bengaluru" in r["note"] and "Cuisines open in Mumbai" in r["note"] and "Do NOT" in r["note"]
     r = call(uid, "search_dishes", {"query": "kesar peda"})
     assert "NOT matches" in r["note"]
+
+
+def test_cancel_deadline_matches_simulator(make_user, call):
+    """The cancel-before time we tell the user is exactly when cancel_order stops working."""
+    from app.commerce import cancel_window_seconds
+    uid = make_user("veg")
+    call(uid, "add_to_cart", {"dish_id": "D0001"})
+    p = call(uid, "preview_order", {})
+    assert "cancel" in p["cancellation_policy"]
+    o = call(uid, "place_order", {"confirmation_id": p["confirmation_id"]})
+    placed = datetime.fromisoformat(str(o["placed_at"]))
+    deadline = datetime.fromisoformat(str(o["cancel_before"]))
+    assert cancel_window_seconds() == 60   # 3 stages x SIM_STAGE_SECONDS=20 in tests
+    assert (deadline - placed).total_seconds() == 60
+    assert "IST" in o["cancellation_policy"] and "Cancel before" in o["message"]
+    assert 0 < o["cancel_seconds_left"] <= 60
+    with session_scope() as s:   # one second before the deadline: still cancellable
+        order = s.get(Order, o["order_id"])
+        advance_order(order, now=deadline - timedelta(seconds=1))
+        assert order.status == "PREPARING"
+        advance_order(order, now=deadline)   # at the deadline it leaves the kitchen
+        assert order.status == "OUT_FOR_DELIVERY"
+    with pytest.raises(CommerceError) as e:
+        call(uid, "cancel_order", {"order_id": o["order_id"]})
+    assert e.value.code == "CANNOT_CANCEL" and "closed at" in str(e.value)
+    t = call(uid, "track_order", {"order_id": o["order_id"]})
+    assert t["cancel_before"] is None and t["cancel_seconds_left"] == 0 and "closed at" in t["cancellation_policy"]

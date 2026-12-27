@@ -78,7 +78,8 @@ def _order(o: dict) -> dict:
     return {"order_id": o["order_id"], "status": o["status"], "restaurant": o["restaurant_name"],
             "items": [f"{i['quantity']} x {i['name']}" for i in o["items"]], "total": o["total"],
             "eta_minutes": o["eta_minutes"], "estimated_delivery": _ist(o.get("estimated_delivery_at")),
-            "deliver_to": o["deliver_to"], "can_cancel": o["can_cancel"], "message": o.get("message") or None,
+            "deliver_to": o["deliver_to"], "can_cancel": o["can_cancel"],
+            "cancellation": o.get("cancellation_policy") or None, "message": o.get("message") or None,
             **({"other_orders": o["other_orders"]} if o.get("other_orders") else {})}
 
 
@@ -104,6 +105,7 @@ def for_llm(name: str, data: dict) -> dict:
         return {"confirmation_id": data["confirmation_id"], "cart": _cart(data["cart"]),
                 "deliver_to": data["deliver_to"], "requires_extra_confirmation": data["requires_extra_confirmation"],
                 "extra_confirmation_reasons": data["extra_confirmation_reasons"] or None,
+                "cancellation": data.get("cancellation_policy") or None,
                 "instructions": data["instructions"]}
     if name in ("place_order", "track_order", "cancel_order"):
         return _order(data)

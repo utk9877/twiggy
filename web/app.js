@@ -258,15 +258,38 @@ function track(orderId) {
   });
   es.onerror = () => { es.close(); setTimeout(() => track(orderId), 4000); };
 }
+// Cancel-before time in the user's clock (the server also sends an IST sentence for Genie)
+function clock(iso) {
+  const d = new Date(iso), withSec = state.cancelShort;
+  return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit", ...(withSec ? { second: "2-digit" } : {}) }).toLowerCase();
+}
+function cancelLine(o) {
+  if (!o.cancel_before) return o.cancellation_policy ? `<div class="muted small" style="margin-top:8px">${esc(o.cancellation_policy)}</div>` : "";
+  return `<div class="cancel-by small" data-until="${esc(o.cancel_before)}" style="margin-top:10px">↩ Cancel before <b>${clock(o.cancel_before)}</b> · <span class="left"></span></div>`;
+}
+function tickCancel() {
+  const el = $("#tracking .cancel-by"); if (!el) return;
+  const left = Math.round((new Date(el.dataset.until) - Date.now()) / 1000);
+  if (left <= 0) {
+    el.innerHTML = "Cancellation window closed: the restaurant has handed it to the rider.";
+    const b = $("#cancel-live"); if (b) b.remove();
+    return;
+  }
+  $(".left", el).textContent = left >= 120 ? `${Math.ceil(left / 60)} min left` : `${left} s left`;
+}
+setInterval(tickCancel, 1000);
 function renderTracking(o) {
   const idx = STEPS.indexOf(o.status);
+  if (o.cancel_before) state.cancelShort = (new Date(o.cancel_before) - new Date(o.placed_at)) < 600000;
   $("#tracking").innerHTML = `<div class="cart-rest">${esc(o.restaurant_name)}</div><div class="mono small">${esc(o.order_id)} · ₹${o.total}</div>
     <div class="muted small">ETA ${o.eta_minutes} min · to ${esc(o.deliver_to)}</div>` +
     (o.status === "CANCELLED" ? '<p><span class="status CANCELLED">CANCELLED</span></p>' :
     `<ul class="steps">${STEPS.map((s, i) => `<li class="${i < idx ? "done" : i === idx ? "now" : ""}">${s.replaceAll("_", " ").toLowerCase()}</li>`).join("")}</ul>`) +
-    (o.can_cancel ? `<button class="btn btn-ghost btn-sm" id="cancel-live" style="margin-top:10px">Cancel order</button>` : "");
+    cancelLine(o) +
+    (o.can_cancel ? `<button class="btn btn-ghost btn-sm" id="cancel-live" style="margin-top:8px">Cancel order</button>` : "");
   const c = $("#cancel-live");
   if (c) c.onclick = () => send(`cancel my order ${o.order_id}`);
+  tickCancel();
 }
 
 // ------------------------------------------------------------------ orders page
@@ -386,6 +409,7 @@ function previewHTML(p, extraNote) {
     `<div class="meta">${multi ? "Each arrives separately; last one in ~" : "ETA "}${p.cart.eta_minutes} min · deliver to ${esc(p.deliver_to)}</div>` +
     (p.requires_extra_confirmation ? `<div class="warn">${esc(p.extra_confirmation_reasons.join("; "))}: ${extraNote}</div>` : "") +
     (p.cart.warnings || []).filter((w) => !/above ₹|budget/i.test(w)).map((w) => `<div class="warn">⚠ ${esc(w)}</div>`).join("") +
+    (p.cancellation_policy ? `<div class="meta">↩ ${esc(p.cancellation_policy)}</div>` : "") +
     `<div class="actions"><button class="btn btn-primary btn-sm yes">Yes, place it</button><button class="btn btn-ghost btn-sm no">No</button></div>` +
     `<div class="small pv-status"></div>`;
 }
@@ -484,6 +508,8 @@ async function directPreview(box) {
       st.innerHTML = ids.length > 1
         ? `✅ ${ids.length} orders placed: ${ids.map((x) => `<span class="mono">${esc(x)}</span>`).join(", ")}. Tracking ${esc(o.order_id)} on the right; all are on the Orders page.`
         : `✅ Order <span class="mono">${esc(o.order_id)}</span> placed · ETA ${o.eta_minutes} min. Live tracking is on the right.`;
+      if (o.cancel_before) state.cancelShort = (new Date(o.cancel_before) - new Date(o.placed_at)) < 600000;
+      if (o.cancel_before) st.innerHTML += `<br><span class="small">↩ Cancel before <b>${clock(o.cancel_before)}</b>${ids.length > 1 ? " (each order separately, from the Orders page or tracking card)" : ""}.</span>`;
       track(o.order_id); loadOrdersQuiet(); refreshCart();
     } catch (e) {
       yes.disabled = no.disabled = false;
