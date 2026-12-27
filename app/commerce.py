@@ -6,15 +6,17 @@ orders (every query is filtered by user_id)."""
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import secrets
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session, selectinload
 
 from app import guardrails as G
-from app.config import CONFIRMATION_TTL_SECONDS, HIGH_VALUE_THRESHOLD, MAX_QTY_PER_ITEM, SIM_STAGE_SECONDS
+from app.config import DATA_DIR, CONFIRMATION_TTL_SECONDS, HIGH_VALUE_THRESHOLD, MAX_QTY_PER_ITEM, SIM_STAGE_SECONDS
 from app.geo import eta_minutes, haversine_km, normalize_city, travel_minutes, user_point
 from app.models import CartItem, Confirmation, Dish, Order, OrderEvent, OrderItem, Restaurant, User
 from app.schemas import (Cart, CartLine, CartUpdate, DishOut, MenuResult, OrderLine, OrderList, OrderOut,
@@ -83,15 +85,38 @@ _STOP = {"food", "something", "some", "want", "order", "please", "get", "the", "
          "deliver", "delivery", "quick", "fast", "cheap", "best", "recommend", "minutes", "arrives", "want"}
 
 
-def _query_terms(query: str | None) -> list[str]:
+_SYNONYMS = {"sweet": "dessert", "sweets": "dessert", "meetha": "dessert", "mithai": "dessert", "desert": "dessert",
+             "biriyani": "biryani", "briyani": "biryani", "noodles": "chinese", "seafood": "seafood"}
+
+
+@lru_cache(maxsize=1)
+def _catalog_text() -> str:
+    """Every word that appears in a dish name, cuisine or restaurant name."""
+    words = set()
+    for f in ("dishes.json", "restaurants.json"):
+        for row in json.loads((DATA_DIR / f).read_text()):
+            for key in ("name", "cuisine"):
+                words.update(re.findall(r"[a-z]+", str(row.get(key, "")).lower()))
+    return " ".join(sorted(words))
+
+
+def _query_terms_split(query: str | None) -> tuple[list[str], list[str]]:
+    """(terms that can match the catalogue, words ignored because no dish/cuisine/restaurant uses them).
+    'light jain lunch' -> ([], ['jain', 'lunch']): diet and allergens come from the profile instead."""
     if not query:
-        return []
-    terms = []
-    for t in re.findall(r"[a-z]+", query.lower()):
-        if t in _STOP or len(t) < 3:
+        return [], []
+    terms, ignored = [], []
+    for w in re.findall(r"[a-z]+", query.lower()):
+        if w in _STOP or len(w) < 3:
             continue
-        terms.append(t[:-1] if t.endswith("s") and len(t) > 4 else t)  # biryanis -> biryani
-    return terms
+        w = _SYNONYMS.get(w, w)
+        w = w[:-1] if w.endswith("s") and len(w) > 4 else w  # biryanis -> biryani
+        (terms if w in _catalog_text() else ignored).append(w)
+    return terms, ignored
+
+
+def _query_terms(query: str | None) -> list[str]:
+    return _query_terms_split(query)[0]
 
 
 def _score(terms: list[str], *fields: str) -> int:
@@ -169,7 +194,7 @@ def search_dishes(s: Session, user: User, *, query: str | None = None, city: str
                   min_spice: int | None = None, max_spice: int | None = None, include_unsafe: bool = False,
                   sort_by: str = "rating", limit: int = 15) -> SearchDishesResult:
     city_n = _city_for(user, city)
-    terms = _query_terms(query)
+    terms, ignored = _query_terms_split(query)
     rs = [_get_restaurant(s, restaurant_id)] if restaurant_id else _load_restaurants(s, city_n)
     found: list[tuple[int, DishOut]] = []
     for r in rs:
@@ -195,6 +220,9 @@ def search_dishes(s: Session, user: User, *, query: str | None = None, city: str
     # "paneer biryani": prefer dishes matching every term over ones matching only "biryani".
     best = max((sc for sc, _ in found), default=0)
     note = None
+    if ignored:
+        note = (f"Ignored words that are not on any menu: {', '.join(ignored)}. Diet and allergens are applied "
+                f"automatically from the user's profile.")
     if terms and len(terms) > 1 and best < len(terms):
         note = (f"No open restaurant in {city_n} has a dish matching all of: {', '.join(terms)}. These are partial "
                 f"matches; tell the user the exact dish isn't available here before suggesting one.")

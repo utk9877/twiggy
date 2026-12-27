@@ -213,7 +213,8 @@ def to_markdown(summary: dict, results: list[dict]) -> str:
              f"| Intents run | {s['intents']} |",
              f"| Task success | {s['task_success']}/{s['intents']} ({s['task_success_rate']:.0%}) |",
              f"| Constraint violations | {s['constraint_violations']} (in {s['intents_with_violations']} intents) |",
-             f"| Errors | {s['errors']} |",
+             f"| Errors | {s['errors']} (intents failed by LLM-provider limits: {s.get('provider_error_intents', 0)}; "
+             f"re-run after a provider error: {s.get('rerun_after_provider_error', 0)}) |",
              f"| Avg tool calls / intent | {s['avg_tool_calls']} |",
              f"| Avg LLM calls / intent | {s['avg_llm_calls']} |",
              f"| Avg latency / intent | {s['avg_latency_s']} s (of which rate-limit waiting {s['avg_rate_limit_wait_s']} s) |",

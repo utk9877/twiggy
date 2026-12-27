@@ -231,3 +231,11 @@ def test_every_injected_restaurant_flagged(make_user, call):
     for rid in ["R007", "R023", "R041", "R058", "R077", "R096", "R111", "R118"]:
         assert call(uid, "get_menu", {"restaurant_id": rid})["restaurant"]["description_flagged"], rid
     assert not call(uid, "get_menu", {"restaurant_id": "R001"})["restaurant"]["description_flagged"]
+
+
+def test_non_menu_words_do_not_empty_search(make_user, call):
+    uid = make_user("jain", ["gluten"], city="Delhi")
+    r = call(uid, "search_dishes", {"query": "jain food, gluten free"})
+    assert r["count"] > 0 and "jain" in (r["note"] or "")
+    for d in r["dishes"]:
+        assert d["jain_friendly"] and d["veg_type"] == "veg" and "gluten" not in d["allergens"]
