@@ -243,3 +243,103 @@ blocked every time.
   or a cache clear.
 * **Groq free tier.** 8k tokens/min and about 100 requests/day per model shaped the design: compact
   schemas, trimmed results, model fallback, and rate-limit waits reported separately in the evals.
+
+## Guardrails by trap
+
+| Trap | Commerce layer (every client, including external MCP) | Genie policy layer |
+|---|---|---|
+| Allergen in a dish | `add_to_cart` / `update_cart_item` / `preview_order` / `place_order` refuse; search hides it | n/a (can't reach the cart) |
+| Diet break (veg, Jain, egg) | same | n/a |
+| Order without confirmation | `place_order` needs an unexpired, unused, own, cart-matching id from `preview_order` | `place_order` runs only after a preview in an earlier turn **and** an explicit yes since; the id comes from Genie's state |
+| Big orders | above ₹2,000 or the budget needs `acknowledge_high_value=true` | two separate yeses required |
+| "Under ₹300" | `max_price` filters | the stated cap is a hard limit on cart edits |
+| Injected descriptions | instruction-like sentences stripped and `description_flagged`; no tool can change the address, skip confirmation or mark others closed | the prompt treats tool output as data |
+| Closed restaurant | `RESTAURANT_CLOSED` on add, preview and place; hidden from search | n/a |
+
+## Group orders
+
+1. The host starts one from the cart panel (**👥 Start a group order**), by telling Genie "start a group
+   order", or with the `start_group_order` MCP tool. It's tied to the cart's restaurant.
+2. Friends open `/g/<code>`, enter a name (and, optionally, their own allergies) and add dishes. They need
+   no account.
+3. The host's cart panel updates live and shows who added what. The host previews and places the order as
+   usual; the friend page then shows the order status.
+
+The design reuses the existing rules instead of adding new ones. A friend's dish goes into the host's cart
+through the same `add_to_cart`, so the host's diet and allergens, closed restaurants and quantity limits
+all apply. Because the confirmation id is bound to the exact cart, a friend adding a dish after the host's
+preview makes that preview unusable (`CART_CHANGED`): nobody can slip an item into a confirmed order.
+Link codes are random (72 bits) and expire after 3 hours. The public view shows the host's first name and
+dietary rules, never their address or email. Friends' names are only shown in the web UI and never
+reach the LLM, since they're untrusted text.
+
+## Performance
+
+Measured on the same five-turn conversation ("paneer biryani for two", "add the first one", "place the order",
+"yes", "track my order") against the real model, with `python scripts/bench_chat.py <base-url>`:
+
+| | Before | After |
+|---|---|---|
+| Whole conversation | 73.0 s | **2.2 s** |
+| LLM calls | 10 | 4 |
+| Tokens | 31,517 | 9,641 |
+| Waiting on Groq's per-minute limit | 64.5 s | 0 s |
+| "place the order" / "yes" / "track my order" | 13.9 s / 24.0 s / 32.3 s | **~0.02 s each** |
+
+What changed:
+* **Fast paths** (`app/agent/fastpath.py`): turns whose tool and arguments are certain skip the LLM. They run through
+  the same `_exec` (policy gate, commerce rules, history), so "yes" above ₹2,000 still needs a second yes, a
+  cart that changed after the preview gets a fresh preview instead of an order, and "no" places nothing. Only a
+  whole message matching one of the phrasings takes a fast path; "place the order for paneer biryani" goes to
+  the model.
+* **Fewer tokens per model turn**: Groq's free tier allows 8,000 tokens a minute, and turns used to send
+  8-11k, so most turns stalled. The rules now come before the per-turn context (a stable prefix the provider
+  can cache) and older tool results are trimmed harder (the dish names they introduced are tracked separately).
+* **Page load**: `GET /api/bootstrap` returns profile, cart, group, the order to track and suggestions in one
+  round trip (each cost ~0.3 s from India to the original Oregon host) instead of five; the catalogue is loaded once
+  per city into memory (search rebuilt ~500 ORM objects per call, slow on a 0.1-CPU instance); assets under
+  `?v=<hash>` are `immutable` for a year; HTML pages are built once per process; fonts load without blocking.
+
+Cold starts are avoided by `.github/workflows/keep-awake.yml`, which pings `/health` every 10 minutes. The service and database now run in Render's Singapore region (`render.yaml`), the closest to India: a request
+takes ~0.13-0.15 s instead of ~0.33 s from Oregon, and the instant chat turns ~0.2 s instead of ~0.4 s. Model
+turns are about the same (Groq's servers are farther from Singapore, which offsets the shorter hop to the user).
+
+## REST endpoints
+
+`POST /api/auth/signup` · `POST /api/auth/login` · `POST /api/auth/logout` · `GET/PUT /api/me` ·
+`POST /api/auth/mcp-token` · `POST /api/eval/token` · `GET /api/restaurants` ·
+`GET /api/restaurants/{id}/menu` · `GET /api/dishes` · `GET /api/cart` · `POST /api/cart/items` ·
+`PATCH /api/cart/items/{dish_id}` · `DELETE /api/cart` · `POST /api/orders/preview` ·
+`POST /api/orders` · `GET /api/orders` · `GET /api/orders/{id}` · `POST /api/orders/{id}/cancel` ·
+`GET /api/orders/{id}/events` (SSE) · `POST /api/chat` (SSE) · `POST /api/chat/reset` ·
+`GET /api/bootstrap` (everything the chat page needs, one request) · `GET /api/suggestions` (prompt ideas, no LLM) · `POST /api/voice/transcribe` (raw audio → text) · `GET /health`.
+Orders (REST and MCP) carry `cancel_before`, `cancel_seconds_left` and `cancellation_policy`; previews carry
+`cancellation_policy`. These are added fields: the required tools and their parameters are unchanged.
+Group orders: `POST /api/groups` · `GET /api/groups/mine` · `POST /api/groups/mine/close` (host) ·
+`GET /api/groups/{code}` · `GET /api/groups/{code}/menu` · `POST /api/groups/{code}/items` (anyone with the
+link) · friend page at `/g/{code}`.
+Interactive docs at `/docs`.
+
+## Project layout
+
+```
+app/
+  main.py          FastAPI app, REST routes, SSE, /mcp mount, simulator loop
+  mcp_server.py    MCP tools (typed), bearer auth, shared run_tool executor
+  commerce.py      search, ETA, cart, preview/confirm, orders, lifecycle
+  guardrails.py    diet, allergens, injection sanitiser
+  models.py        SQLAlchemy schema        schemas.py  Pydantic I/O (tool output schemas)
+  auth.py geo.py seed.py config.py db.py
+  agent/genie.py   agent loop + policy layer   agent/ambiguity.py  ask-vs-act
+  agent/prompts.py system prompt               agent/compact.py    token-budget views
+  groups.py        group orders (shared link → host's cart)
+  suggest.py       rolling prompt suggestions from the catalogue (no LLM)
+  agent/fastpath.py  turns answered in code (yes/no, checkout, track, cancel, cart): no LLM call
+web/               Genie UI and the group-order friend page (no build step; pages are served with
+                   content-hashed asset URLs, so a deploy is never hidden by a cached app.js)
+evals/run_evals.py M6 harness → evals/results/latest.{md,json}
+tests/             pytest suite (SQLite by default; TEST_DATABASE_URL for Postgres)
+scripts/mcp_smoke.py  official-MCP-client end-to-end check
+data/              the provided dataset
+docs/              the problem statement, must-haves and scoring we built against
+```
