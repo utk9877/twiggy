@@ -209,7 +209,8 @@ def summarize(results: list[dict]) -> dict:
 def to_markdown(summary: dict, results: list[dict]) -> str:
     s = summary
     lines = [f"# Eval results ({datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')})", "",
-             f"Model: `{s['primary_model']}` (calls served: {s['models']})", "",
+             f"Primary model `{s['primary_model']}`. LLM calls served: "
+             + ", ".join(f"`{m}` {n}" for m, n in sorted(s["models"].items(), key=lambda kv: -kv[1])), "",
              "| Metric | Value |", "|---|---|",
              f"| Intents run | {s['intents']} |",
              f"| Task success | {s['task_success']}/{s['intents']} ({s['task_success_rate']:.0%}) |",
