@@ -14,7 +14,7 @@ flowchart LR
     DISP{ASGI dispatcher}
     AUTHMW[BearerAuthASGI<br/>401 without a valid user token]
     MCP[MCP server /mcp<br/>MCPServer, Streamable HTTP, stateless<br/>13 typed tools]
-    REST[REST API /api/*<br/>auth, profile, catalogue, cart, orders,<br/>/api/eval/token, SSE tracking,<br/>suggestions, voice]
+    REST[REST API /api/*<br/>auth incl. Google sign-in, profile, catalogue, cart, orders,<br/>/api/eval/token, SSE tracking,<br/>suggestions, voice]
     SUG[suggest.py<br/>prompt ideas from the catalogue]
     GENIE[Genie agent /api/chat<br/>LLM loop + code policy layer]
     EXEC[run_tool executor<br/>one transaction per tool call]
@@ -26,6 +26,7 @@ flowchart LR
   DB[(Postgres on Render<br/>SQLite locally)]
   LLM[Groq<br/>gpt-oss-120b,<br/>Qwen and gpt-oss-20b fallbacks]
   STT[Groq Whisper<br/>whisper-large-v3-turbo]
+  GOOG[Google sign-in<br/>tokeninfo: checks the ID token]
 
   CD & GT -->|Bearer token| DISP
   WEB -->|Bearer token| DISP
@@ -35,6 +36,7 @@ flowchart LR
   REST --> GENIE
   REST --> SUG --> COM
   REST -->|mic audio| STT
+  REST -->|Google ID token| GOOG
   GENIE -->|same tool schemas, from mcp.list_tools| LLM
   GENIE -->|gated tool calls| EXEC
   EXEC --> COM --> GR
@@ -87,6 +89,13 @@ commerce module**.
    prompt itself, and "cancel my order" with several open orders lists them and asks which.
 8. **Page load**: `GET /api/bootstrap` returns profile, cart, open group order, the order to keep tracking and
    suggestions in one round trip.
+9. **Login**: email and password (`/api/auth/login`, scrypt) or **Continue with Google**. For Google, the page
+   asks `GET /api/auth/config` for the public client id (no id, no button), loads Google Identity Services, and
+   posts the signed ID token it gets to `POST /api/auth/google`. `auth.verify_google_id_token` sends it to
+   Google's `tokeninfo` (signature and expiry), then requires `aud` = our client id, `iss` = Google and a
+   verified email. The email finds the account or creates one (new users are sent to Profile to set diet,
+   allergies and city). Either way the server issues its own opaque bearer token, so everything after login,
+   including MCP, works the same for password and Google users.
 
 ## Data model
 
@@ -103,7 +112,7 @@ users ──< api_tokens        (sha256(token) only, label web|mcp|eval, expires
 
 | Table | Key columns |
 |---|---|
-| `users` | email (unique), scrypt `password_hash`, `diet` (veg/jain/eggetarian/nonveg), `allergens` JSON, `city`, `address`, `lat/lng`, `budget`, `is_eval` |
+| `users` | email (unique), scrypt `password_hash` (empty for Google-only accounts), `diet` (veg/jain/eggetarian/nonveg), `allergens` JSON, `city`, `address`, `lat/lng`, `budget`, `is_eval` |
 | `restaurants` | dataset ids `R001..R120`, `city`, `cuisine`, raw `description` (untrusted), `lat/lng`, `is_open`, `price_band` |
 | `dishes` | dataset ids `D0001..D3000`, `veg_type`, `jain_friendly`, `spice_level`, `allergens` JSON, `price`, `prep_minutes` |
 | `cart_items` | `(user_id, dish_id)` unique, `quantity` |
@@ -122,6 +131,7 @@ so ids can't be probed). Tests cover both (`test_orders_are_isolated`, `test_con
 
 | Rule | Where | How |
 |---|---|---|
+| Google sign-in is trusted only for this app | `auth.verify_google_id_token` | ID token checked by Google (`tokeninfo`), then `aud` = `GOOGLE_CLIENT_ID`, `iss` = Google, `email_verified`; anything else is a 401. The verified email links to an existing account |
 | ETA = prep + travel | `geo.py` | haversine(restaurant, user) × 1.3 road factor at 20 km/h + 5 min pickup. Dish ETA uses its prep time; cart ETA uses the slowest item; restaurant ETA uses its fastest dish that fits the user |
 | Closed restaurants can't take orders | `commerce._check_dish_allowed` | enforced in `add_to_cart`, `update_cart_item`, `preview_order`, `place_order`; closed ones are hidden from search unless `include_closed` |
 | Only restaurants in the user's city | `commerce._check_dish_allowed` | `WRONG_CITY` on every add path (REST, MCP, group link) and at checkout |
@@ -208,8 +218,8 @@ gets the default profile and is sent to Profile to set diet, allergies and city 
   behind Render's proxy. We give up server-initiated notifications over MCP, but none of these
   tools needs them (order tracking pushes to the web app over SSE instead).
 * **Opaque bearer tokens, not OAuth.** Simple for graders (`POST /api/eval/token`) and for pasting
-  into Claude Desktop or Inspector; only hashes are stored; tokens expire in 30 days. Full MCP OAuth
-  would be next.
+  into Claude Desktop or Inspector; only hashes are stored; tokens expire in 30 days. Google is used only to
+  prove who is logging in to the web app; it then gets the same opaque token. Full MCP OAuth would be next.
 * **Chat state in memory.** Conversations live in the process (per user and conversation id).
   That's fine for one instance; a restart loses chat history but never carts or orders, which are
   in the DB.
