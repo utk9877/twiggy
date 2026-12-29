@@ -58,7 +58,8 @@ token with Google (issued for this app, by Google, verified email); only the pub
 
 To enable it on your own deploy: in Google Cloud → Google Auth Platform → Clients, create a **Web application**
 client with your site under **Authorized JavaScript origins** (e.g. `http://localhost:8000`; no redirect URIs),
-publish the app under **Audience** (or add test users), and set `GOOGLE_CLIENT_ID`. Unset, the button is hidden.
+publish the app under **Audience** (or add test users), and set `GOOGLE_CLIENT_ID` (on Render: service →
+Environment; it is not in `render.yaml`, since a value-less key there fails automatic Blueprint syncs). Unset, the button is hidden.
 
 ## Test token and MCP
 
