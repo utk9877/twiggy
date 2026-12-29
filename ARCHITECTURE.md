@@ -304,7 +304,7 @@ What changed:
   per city into memory (search rebuilt ~500 ORM objects per call, slow on a 0.1-CPU instance); assets under
   `?v=<hash>` are `immutable` for a year; HTML pages are built once per process; fonts load without blocking.
 
-Cold starts are avoided by `.github/workflows/keep-awake.yml`, which pings `/health` every 10 minutes. The service and database now run in Render's Singapore region (`render.yaml`), the closest to India: a request
+Cold starts (~30-60 s after 15 idle minutes on Render's free tier) are made rarer by `.github/workflows/keep-awake.yml`, which pings `/health` on a 10-minute schedule; GitHub runs schedules best-effort, so an external uptime pinger is the reliable option. The service and database now run in Render's Singapore region (`render.yaml`), the closest to India: a request
 takes ~0.13-0.15 s instead of ~0.33 s from Oregon, and the instant chat turns ~0.2 s instead of ~0.4 s. Model
 turns are about the same (Groq's servers are farther from Singapore, which offsets the shorter hop to the user).
 
