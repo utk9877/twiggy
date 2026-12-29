@@ -21,6 +21,8 @@ services:
         value: qwen/qwen3.8-27b,openai/gpt-oss-20b
       - key: SIM_STAGE_SECONDS
         value: "20"
+      - key: GOOGLE_CLIENT_ID   # optional: enables "Sign in with Google"
+        sync: false
 databases:
   - name: twiggy-db
     plan: free

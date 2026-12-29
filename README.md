@@ -19,7 +19,7 @@ pip install -r requirements-dev.txt
 cp .env.example .env            # add GROQ_API_KEY (only Genie and the evals need it)
 uvicorn app.main:app --port 8000   # http://localhost:8000; first start seeds the dataset and test users
 
-pytest -q                                          # 135 tests
+pytest -q                                          # 144 tests
 python scripts/mcp_smoke.py http://localhost:8000  # end to end with the official MCP client
 python -m evals.run_evals                          # M6 evals (intents 1-25; --all for 40)
 ```
@@ -38,6 +38,7 @@ service + free Postgres, Singapore): New → Blueprint → this repo → enter `
 | `SIM_STAGE_SECONDS` | seconds per order status in the simulator (default 20) |
 | `CONFIRMATION_TTL_SECONDS` | confirmation id lifetime (default 600) |
 | `PUBLIC_BASE_URL` | base of group-order share links (optional; Render's URL is used by default) |
+| `GOOGLE_CLIENT_ID` | optional: enables **Continue with Google** (OAuth web client id; public, not a secret) |
 
 No secrets are in the repo or its history: `.env` is git-ignored and the deployed key lives in Render.
 
@@ -89,7 +90,7 @@ return `isError: true` with a stable code (`ALLERGEN_VIOLATION`, `INVALID_CONFIR
 
 | | Feature | Status |
 |---|---|---|
-| M1 | Sign up / log in; profile with address, diet, allergens, budget; per-user data | ✅ scrypt passwords, hashed tokens, every query scoped by user |
+| M1 | Sign up / log in; profile with address, diet, allergens, budget; per-user data | ✅ email + password (scrypt) or **Continue with Google**; hashed tokens; every query scoped by user |
 | M2 | Search filters, menus, carts, lifecycle simulator, closed-restaurant rules | ✅ ETA = prep time + distance-based travel |
 | M3 | Typed MCP tools, per-user auth, confirmation id required | ✅ verified with the official MCP client |
 | M4 | Natural-language ordering, multi-turn edits, one clarifying question, preview then wait for yes | ✅ ask-vs-act decided in code |

@@ -99,6 +99,7 @@ function logout() {
   ["#cart", "#tracking", "#orders-list", "#profile-mini", "#turn-stats", "#suggestions"].forEach((q) => ($(q).innerHTML = ""));
   $("#turn-stats").textContent = "";
   $("#tracking-card").hidden = true;
+  $("#profile-welcome").hidden = true;
   $("#nav").hidden = true;
   show("auth");
 }
@@ -135,6 +136,31 @@ $("#signup-form").onsubmit = async (e) => {
     state.token = r.token; localStorage.setItem("twg_token", r.token); boot();
   } catch (err) { $("#auth-error").textContent = err.message; }
 };
+// Sign in with Google: shown only when the server has a client id. Google's script is loaded on demand.
+async function setupGoogle() {
+  let cfg;
+  try { cfg = await api("/api/auth/config"); } catch { return; }
+  if (!cfg.google_client_id) return;
+  const s = document.createElement("script");
+  s.src = "https://accounts.google.com/gsi/client"; s.async = true;
+  s.onload = () => {
+    google.accounts.id.initialize({ client_id: cfg.google_client_id, callback: onGoogleCredential });
+    google.accounts.id.renderButton($("#google-btn"), { theme: "outline", size: "large", text: "continue_with", width: 320 });
+    $("#google-signin").hidden = false;
+  };
+  document.head.appendChild(s);
+}
+async function onGoogleCredential({ credential }) {
+  $("#auth-error").textContent = "";
+  try {
+    const r = await api("/api/auth/google", { method: "POST", body: { credential } });
+    state.token = r.token; localStorage.setItem("twg_token", r.token);
+    await boot();
+    if (r.new_user) { show("profile"); $("#profile-welcome").hidden = false; }
+  } catch (e) { $("#auth-error").textContent = e.message; }
+}
+setupGoogle();
+
 $("#logout").onclick = logout;
 $$("#nav .navlink[data-view]").forEach((b) => b.onclick = () => show(b.dataset.view));
 
@@ -166,7 +192,7 @@ $("#profile-form").onsubmit = async (e) => {
     state.profile = await api("/api/me", { method: "PUT", body });
     renderProfileMini();
     $("#who").textContent = state.profile.name || state.profile.email;
-    saved.style.color = ""; saved.textContent = "Saved ✓";
+    saved.style.color = ""; saved.textContent = "Saved ✓"; $("#profile-welcome").hidden = true;
   } catch (err) { saved.style.color = "var(--bad)"; saved.textContent = "Not saved: " + err.message; }
   clearTimeout(saved.t); saved.t = setTimeout(() => (saved.textContent = ""), 4000);
 };

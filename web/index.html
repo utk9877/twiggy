@@ -73,6 +73,10 @@
         <label>Default budget per order (₹)<input name="budget" type="number" min="0"></label>
         <button class="btn btn-primary" type="submit">Create account</button>
       </form>
+      <div id="google-signin" hidden>
+        <div class="or"><span>or</span></div>
+        <div id="google-btn"></div>
+      </div>
       <p id="auth-error" class="error" role="alert"></p>
     </div>
 
@@ -146,7 +150,8 @@
 <!-- PROFILE -->
 <section id="profile" class="view page" hidden>
   <div class="page-head"><div class="pills"><span class="pill">Profile</span></div><h2 class="display-sm">Diet, allergies and delivery</h2>
-    <p class="lede">Genie and every MCP client read these rules from your profile.</p></div>
+    <p class="lede">Genie and every MCP client read these rules from your profile.</p>
+    <p id="profile-welcome" class="notice" hidden>Welcome! Set your diet, allergies and city before ordering: Genie enforces them on every order.</p></div>
   <div class="card">
     <form id="profile-form" class="form">
       <label>Name <input name="name"></label>

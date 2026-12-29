@@ -193,6 +193,13 @@ blocked every time.
 
 ## Trade-offs
 
+**Google sign-in checks the ID token with Google's `tokeninfo` endpoint.** The page uses Google Identity Services,
+which hands back a signed ID token; the server sends it to `tokeninfo` (Google checks signature and expiry) and
+then checks `aud` is our client id, `iss` is Google and the email is verified. No client secret and no extra crypto
+dependency, at the cost of one call to Google per sign-in (fine at this scale; verifying against Google's JWKS
+locally is the swap if sign-ins grow). A verified Google email signs into the account with that email; a new one
+gets the default profile and is sent to Profile to set diet, allergies and city before ordering.
+
 * **One service, in-process agent.** Genie calls the tool executor directly instead of going
   through an MCP client over HTTP to itself. It still uses the same tools (names and parameters) and the same executor;
   this saves a network hop and a second auth path. An HTTP-level MCP test
@@ -310,7 +317,7 @@ turns are about the same (Groq's servers are farther from Singapore, which offse
 
 ## REST endpoints
 
-`POST /api/auth/signup` · `POST /api/auth/login` · `POST /api/auth/logout` · `GET/PUT /api/me` ·
+`POST /api/auth/signup` · `POST /api/auth/login` · `POST /api/auth/google` · `GET /api/auth/config` · `POST /api/auth/logout` · `GET/PUT /api/me` ·
 `POST /api/auth/mcp-token` · `POST /api/eval/token` · `GET /api/restaurants` ·
 `GET /api/restaurants/{id}/menu` · `GET /api/dishes` · `GET /api/cart` · `POST /api/cart/items` ·
 `PATCH /api/cart/items/{dish_id}` · `DELETE /api/cart` · `POST /api/orders/preview` ·

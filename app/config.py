@@ -52,6 +52,8 @@ PICKUP_BUFFER_MIN = 5
 # Allows POST /api/eval/token (the graders' contract). On by default.
 ENABLE_EVAL_TOKEN = os.getenv("ENABLE_EVAL_TOKEN", "1") == "1"
 TOKEN_TTL_DAYS = int(_float("TOKEN_TTL_DAYS", 30))
+# "Sign in with Google": the OAuth web client id (public, not a secret). Empty hides the button.
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
 
 # Group orders: shared links friends use to add to the host's cart
 GROUP_TTL_HOURS = _float("GROUP_TTL_HOURS", 3)

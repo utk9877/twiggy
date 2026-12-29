@@ -25,8 +25,9 @@ from app import groups as GRP
 from app import suggest
 from app.schemas import Quantity
 from app.agent.genie import genie
+from app import auth as A
 from app.auth import bearer_from_header, hash_password, issue_token, revoke_token, user_for_token, verify_password
-from app.config import ENABLE_EVAL_TOKEN, GROQ_API_KEY, GROQ_BASE_URL, ROOT
+from app.config import ENABLE_EVAL_TOKEN, GOOGLE_CLIENT_ID, GROQ_API_KEY, GROQ_BASE_URL, ROOT
 from app.db import session_scope
 from app.geo import CITY_CENTERS, normalize_city
 from app.mcp_server import BearerAuthASGI, mcp, run_tool
@@ -132,6 +133,10 @@ class LoginIn(BaseModel):
     password: str
 
 
+class GoogleLoginIn(BaseModel):
+    credential: str = Field(min_length=20, max_length=4096)  # the ID token from Google's sign-in button
+
+
 def _apply_profile(u: User, p: ProfileUpdate, *, partial: bool = False) -> None:
     sent = p.model_dump(exclude_unset=partial)
     for f in ("diet", "allergens", "name"):
@@ -170,6 +175,34 @@ def login(body: LoginIn):
         if u is None or not verify_password(body.password, u.password_hash):
             raise HTTPException(401, "Wrong email or password")
         return {"token": issue_token(s, u), "profile": C.profile(u).model_dump()}
+
+
+@api.get("/api/auth/config", tags=["auth"])
+def auth_config():
+    """What the login page can offer. The Google client id is public (it's in every page that shows the button)."""
+    return {"google_client_id": GOOGLE_CLIENT_ID or None}
+
+
+@api.post("/api/auth/google", tags=["auth"])
+def login_google(body: GoogleLoginIn):
+    """Sign in with Google. A verified Google email logs into the account with that email, or creates one.
+
+    New accounts get the default profile and `new_user: true`, so the page sends them to Profile to set their
+    diet, allergies and city before ordering.
+    """
+    try:
+        g = A.verify_google_id_token(body.credential)
+    except A.GoogleAuthError as e:
+        raise HTTPException(401, str(e))
+    with session_scope() as s:
+        u = s.scalar(select(User).where(User.email == g["email"]))
+        new_user = u is None
+        if new_user:
+            u = User(email=g["email"], name=(g["name"] or "")[:120] or None)
+            _apply_profile(u, ProfileIn())
+            s.add(u)
+            s.flush()
+        return {"token": issue_token(s, u), "profile": C.profile(u).model_dump(), "new_user": new_user}
 
 
 @api.post("/api/auth/logout", tags=["auth"])
