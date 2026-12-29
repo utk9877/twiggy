@@ -52,6 +52,14 @@ Password for all: **`twiggy123`** (the login page also has one-click buttons).
 | `jain@twiggy.app` | Jain, gluten-free, Mumbai, budget ₹400 |
 | `foodie@twiggy.app` | Non-veg, shellfish allergy, Hyderabad, budget ₹800 |
 
+Or use **Continue with Google** on the login page: a verified Google email signs into the account with that email
+(or creates one, which opens Profile to set diet, allergies and city before ordering). The server checks the ID
+token with Google (issued for this app, by Google, verified email); only the public client id is configured.
+
+To enable it on your own deploy: in Google Cloud → Google Auth Platform → Clients, create a **Web application**
+client with your site under **Authorized JavaScript origins** (e.g. `http://localhost:8000`; no redirect URIs),
+publish the app under **Audience** (or add test users), and set `GOOGLE_CLIENT_ID`. Unset, the button is hidden.
+
 ## Test token and MCP
 
 ```bash
